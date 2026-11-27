@@ -268,14 +268,26 @@ struct Poster: View {
     var focused = false
     var progress: Double = 0
     var badge: String?
+    var previewWidth: CGFloat?
+    var previewDetails: Media?
+
+    static func height(for media: Media, width: CGFloat) -> CGFloat {
+        width * (media.isLive ? (media.shape == "landscape" ? 0.6 : 1) : 1.5)
+    }
 
     var body: some View {
+        let height = Self.height(for: media, width: width)
         ZStack(alignment: .bottomLeading) {
             Theme.placeholder
-            Text(media.name).font(Theme.serif(width * 0.19)).multilineTextAlignment(.center)
-                .lineLimit(4).padding(9).frame(maxWidth: .infinity, maxHeight: .infinity)
-            Artwork(url: media.poster ?? media.background, fit: media.isLive)
-            Color.black.opacity(focused ? 0 : 0.22)
+            portrait
+                .frame(width: width, height: height)
+                .clipped()
+                .opacity(previewWidth == nil ? 1 : 0)
+            if previewWidth != nil {
+                previewArtwork
+                    .transition(.opacity)
+            }
+            Color.black.opacity(previewWidth == nil && !focused ? 0.22 : 0)
             if progress > 0 {
                 GeometryReader { area in
                     ZStack(alignment: .leading) {
@@ -290,13 +302,56 @@ struct Poster: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(6)
             }
         }
-        .frame(width: width, height: width * (media.isLive ? (media.shape == "landscape" ? 0.6 : 1) : 1.5))
+        .frame(width: previewWidth ?? width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: 7))
         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(focused ? Theme.gold.opacity(0.88) : Theme.ink.opacity(0.04)))
         .shadow(color: focused ? Theme.gold.opacity(0.25) : .clear, radius: 9, y: 4)
-        .scaleEffect(focused ? 1.05 : 1)
+        .scaleEffect(focused && !media.canExpandPoster ? 1.05 : 1)
         .animation(.easeOut(duration: 0.16), value: focused)
         .accessibilityLabel(media.name)
+    }
+
+    private var portrait: some View {
+        ZStack {
+            Text(media.name).font(Theme.serif(width * 0.19)).multilineTextAlignment(.center)
+                .lineLimit(4).padding(9).frame(maxWidth: .infinity, maxHeight: .infinity)
+            Artwork(url: media.poster ?? media.background, fit: media.isLive)
+        }
+    }
+
+    private var previewArtwork: some View {
+        let details = previewDetails ?? media
+        let backdrop = details.previewArtwork ?? media.previewArtwork
+        let logo = details.logo ?? media.logo
+        return GeometryReader { area in
+            ZStack(alignment: .bottomLeading) {
+                AsyncImage(url: backdrop, transaction: Transaction(animation: .easeOut(duration: 0.18))) { phase in
+                    if let artwork = phase.image {
+                        artwork.resizable().scaledToFill()
+                            .frame(width: area.size.width, height: area.size.height).clipped()
+                    } else {
+                        Artwork(url: media.poster ?? details.poster, fit: true)
+                            .frame(width: area.size.width, height: area.size.height)
+                    }
+                }
+                LinearGradient(stops: [.init(color: .clear, location: 0.24), .init(color: .black.opacity(0.9), location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+                VStack(alignment: .leading, spacing: 5) {
+                    AsyncImage(url: logo) { phase in
+                        if let picture = phase.image {
+                            picture.resizable().scaledToFit()
+                                .frame(maxWidth: area.size.width * 0.62, maxHeight: area.size.height * 0.26, alignment: .bottomLeading)
+                        } else {
+                            Text(details.name).font(Theme.serif(24)).lineLimit(1)
+                        }
+                    }
+                    MediaInfo(media: details)
+                }
+                .padding(.horizontal, 13)
+                .padding(.bottom, progress > 0 ? 20 : 13)
+            }
+            .frame(width: area.size.width, height: area.size.height)
+        }.accessibilityHidden(true)
     }
 }
 

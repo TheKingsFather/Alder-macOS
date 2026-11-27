@@ -1,11 +1,26 @@
+import AppKit
 import SwiftUI
 
 @MainActor
 struct BrowseScreen: View {
+    private enum PosterSection: Hashable {
+        case continuing, catalog(String), grid(Tab)
+    }
+
+    private struct PosterLocation: Hashable {
+        let section: PosterSection
+        let key: String
+    }
+
     @EnvironmentObject private var store: AlderStore
     @Environment(\.alderScale) private var scale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hero: Media?
     @State private var expandedHero: Media?
+    @State private var hoveredPoster: PosterLocation?
+    @State private var keyboardPoster: PosterLocation?
+    @State private var expandedPoster: PosterLocation?
+    @State private var preferPointer = false
     @State private var query = ""
     @State private var results: [Media] = []
     @State private var searching = false
@@ -23,6 +38,7 @@ struct BrowseScreen: View {
     @State private var tmdbAvailable = false
     @State private var pendingRemove: Media?
     @FocusState private var searchFocused: Bool
+    @FocusState private var nativePosterFocus: PosterLocation?
 
     private var margin: CGFloat { 48 * scale }
     private var browseRows: [CatalogRow] {
@@ -51,6 +67,17 @@ struct BrowseScreen: View {
     private var currentHero: Media? { expandedHero ?? hero ?? defaultHero }
     private var noRows: Bool { browseRows.isEmpty && (store.tab != .home || store.continueWatching.isEmpty) }
     private var isGrid: Bool { [.discover, .library, .search].contains(store.tab) }
+    private var highlightedPoster: PosterLocation? {
+        guard store.detail == nil, store.playback == nil, store.sheet == nil else { return nil }
+        return preferPointer ? hoveredPoster ?? keyboardPoster : keyboardPoster ?? hoveredPoster
+    }
+    private var heroNeedsDetails: Bool {
+        !isGrid || (expandedPoster?.key != nil && expandedPoster?.key == (hero ?? defaultHero)?.key)
+    }
+    private var heroDetailsTaskID: String {
+        [store.selected.uuidString, store.tab.id, (hero ?? defaultHero)?.key ?? "", heroNeedsDetails ? "details" : "summary"].joined(separator: "|")
+    }
+    private var previewAnimation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.22) }
 
     var body: some View {
         GeometryReader { area in
@@ -66,12 +93,13 @@ struct BrowseScreen: View {
                     case .discover: discover(width: area.size.width)
                     case .library: library(width: area.size.width)
                     case .search: search(width: area.size.width)
-                    default: shelves(height: area.size.height)
+                    default: shelves(size: area.size)
                     }
                 }
             }
         }
         .onChange(of: store.tab) { next in
+            resetPosterSelection()
             hero = nil
             expandedHero = nil
             genre = "All genres"
@@ -81,17 +109,34 @@ struct BrowseScreen: View {
             }
         }
         .onChange(of: store.selected) { _ in
+            resetPosterSelection()
             hero = nil
             expandedHero = nil
             query = ""
             results = []
             grid = []
         }
-        .task(id: (hero ?? defaultHero)?.key ?? "") {
+        .onChange(of: store.detail?.key) { if $0 != nil { resetPosterSelection() } }
+        .onChange(of: store.playback?.id) { if $0 != nil { resetPosterSelection() } }
+        .onChange(of: nativePosterFocus) { if let location = $0 { selectWithKeyboard(location) } }
+        .onChange(of: highlightedPoster) { location in
+            guard let location, let media = media(at: location), hero?.key != media.key else { return }
+            expandedHero = nil
+            hero = media
+        }
+        .task(id: highlightedPoster) {
+            let location = highlightedPoster
+            if expandedPoster != location { withAnimation(previewAnimation) { expandedPoster = nil } }
+            guard let location, media(at: location)?.canExpandPoster == true else { return }
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, highlightedPoster == location else { return }
+            withAnimation(previewAnimation) { expandedPoster = location }
+        }
+        .task(id: heroDetailsTaskID) {
             guard let item = hero ?? defaultHero else { expandedHero = nil; return }
             expandedHero = nil
-            guard !isGrid else { return }
-            try? await Task.sleep(nanoseconds: 170_000_000)
+            guard heroNeedsDetails else { return }
+            if !isGrid { try? await Task.sleep(nanoseconds: 170_000_000) }
             guard !Task.isCancelled else { return }
             let enriched = await store.resolvedDetails(item)
             guard !Task.isCancelled else { return }
@@ -104,6 +149,29 @@ struct BrowseScreen: View {
                 pendingRemove = nil
             }
         } message: { Text(pendingRemove?.name ?? "") }
+    }
+
+    private func resetPosterSelection() {
+        hoveredPoster = nil
+        keyboardPoster = nil
+        nativePosterFocus = nil
+        expandedPoster = nil
+        preferPointer = false
+    }
+
+    private func media(at location: PosterLocation) -> Media? {
+        posterItems(in: location.section).first { $0.key == location.key }
+    }
+
+    private func posterItems(in section: PosterSection) -> [Media] {
+        switch section {
+        case .continuing: return store.continueWatching
+        case .catalog(let id): return browseRows.first { $0.id == id }.map { Array($0.media.prefix(30)) } ?? []
+        case .grid(.discover): return grid
+        case .grid(.library): return filteredLibrary
+        case .grid(.search): return results
+        case .grid: return []
+        }
     }
 
     private var navigation: some View {
@@ -157,68 +225,90 @@ struct BrowseScreen: View {
         }
     }
 
-    private func shelves(height: CGFloat) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 19 * scale) {
-                if let media = currentHero {
-                    VStack(alignment: .leading, spacing: 8 * scale) {
-                        Button { store.show(media) } label: {
-                            TitleArtwork(media: media, height: 65 * scale)
-                        }.buttonStyle(.plain)
-                        MediaInfo(media: media)
-                        if let description = media.description {
-                            Text(description).font(Theme.body(14 * scale, weight: .medium))
-                                .lineSpacing(2).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+    private func shelves(size: CGSize) -> some View {
+        ScrollViewReader { vertical in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 19 * scale) {
+                    if let media = currentHero {
+                        VStack(alignment: .leading, spacing: 8 * scale) {
+                            Button { store.show(media) } label: {
+                                TitleArtwork(media: media, height: 65 * scale)
+                            }.buttonStyle(.plain)
+                            MediaInfo(media: media)
+                            if let description = media.description {
+                                Text(description).font(Theme.body(14 * scale, weight: .medium))
+                                    .lineSpacing(2).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .frame(maxWidth: 550 * scale, alignment: .bottomLeading)
+                        .frame(height: max(115, size.height * 0.31 - 30 * scale), alignment: .bottomLeading)
+                        .padding(.horizontal, margin)
+                        .padding(.bottom, 3 * scale)
+                    }
+
+                    if store.tab == .home, !store.continueWatching.isEmpty {
+                    shelf("Continue", items: store.continueWatching, section: .continuing, viewport: size.width, watching: true)
+                            .id(PosterSection.continuing)
+                    }
+                    ForEach(browseRows.prefix(18)) { row in
+                    shelf(row.catalog.name, items: Array(row.media.prefix(30)), section: .catalog(row.id), viewport: size.width, row: row)
+                            .id(PosterSection.catalog(row.id))
+                    }
+
+                    if noRows {
+                        if store.loading {
+                            ProgressView().tint(Theme.gold).frame(maxWidth: .infinity).padding(.top, 70)
+                        } else if store.tab == .live {
+                            EmptyState(icon: "dot.radiowaves.left.and.right", title: "No live channels",
+                                       detail: "Connect a Stremio account with a live TV add-on or add its manifest here.")
+                            Button("Open Add-ons") { store.sheet = .addons }.buttonStyle(GlassButtonStyle(primary: true))
+                                .frame(maxWidth: .infinity)
+                        } else {
+                            EmptyState(icon: "rectangle.stack", title: "No catalogs yet",
+                                       detail: "Connect Stremio or add a catalog in Settings → Add-ons.")
+                            Button("Refresh") { store.refresh() }.buttonStyle(GlassButtonStyle())
+                                .frame(maxWidth: .infinity)
                         }
                     }
-                    .frame(maxWidth: 550 * scale, alignment: .bottomLeading)
-                    .frame(height: max(115, height * 0.31 - 30 * scale), alignment: .bottomLeading)
-                    .padding(.horizontal, margin)
-                    .padding(.bottom, 3 * scale)
                 }
-
-                if store.tab == .home, !store.continueWatching.isEmpty {
-                    shelf("Continue", items: store.continueWatching, watching: true)
-                }
-                ForEach(browseRows.prefix(18)) { row in
-                    shelf(row.catalog.name, items: Array(row.media.prefix(30)), row: row)
-                }
-
-                if noRows {
-                    if store.loading {
-                        ProgressView().tint(Theme.gold).frame(maxWidth: .infinity).padding(.top, 70)
-                    } else if store.tab == .live {
-                        EmptyState(icon: "dot.radiowaves.left.and.right", title: "No live channels",
-                                   detail: "Connect a Stremio account with a live TV add-on or add its manifest here.")
-                        Button("Open Add-ons") { store.sheet = .addons }.buttonStyle(GlassButtonStyle(primary: true))
-                            .frame(maxWidth: .infinity)
-                    } else {
-                        EmptyState(icon: "rectangle.stack", title: "No catalogs yet",
-                                   detail: "Connect Stremio or add a catalog in Settings → Add-ons.")
-                        Button("Refresh") { store.refresh() }.buttonStyle(GlassButtonStyle())
-                            .frame(maxWidth: .infinity)
-                    }
-                }
+                .padding(.bottom, 26)
             }
-            .padding(.bottom, 26)
+            .scrollIndicators(.hidden)
+            .background(PosterKeyboardInput { key in handleShelfKeyboard(key, using: vertical) })
+            .id(store.tab)
         }
-        .scrollIndicators(.hidden)
-        .id(store.tab)
     }
 
-    private func shelf(_ name: String, items: [Media], watching: Bool = false, row: CatalogRow? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 7 * scale) {
+    private func shelf(_ name: String, items: [Media], section: PosterSection, viewport: CGFloat,
+                       watching: Bool = false, row: CatalogRow? = nil) -> some View {
+        let width = (store.preferences.posterSize == "Large" ? 110 : store.preferences.posterSize == "Small" ? 78 : 93) * scale
+        let limit = max(width, viewport - margin * 2)
+        return VStack(alignment: .leading, spacing: 7 * scale) {
             Caps(name).padding(.horizontal, margin)
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: 12 * scale) {
-                    ForEach(items, id: \.key) { media in
-                        posterButton(media, width: (store.preferences.posterSize == "Large" ? 110 : store.preferences.posterSize == "Small" ? 78 : 93) * scale,
-                                     watching: watching, row: row)
+            ScrollViewReader { horizontal in
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 12 * scale) {
+                        ForEach(items, id: \.key) { media in
+                            let location = PosterLocation(section: section, key: media.key)
+                            posterButton(media, at: location, width: width, previewLimit: limit, watching: watching, row: row)
+                                .id(location)
+                        }
                     }
+                    .padding(.horizontal, margin)
+                    .padding(.vertical, 8 * scale)
                 }
-                .padding(.horizontal, margin)
-                .padding(.vertical, 8 * scale)
-            }.scrollIndicators(.hidden)
+                .scrollIndicators(.hidden)
+                .focusSection()
+                .task(id: expandedPoster) {
+                    guard let expandedPoster, expandedPoster.section == section else { return }
+                    if !reduceMotion { try? await Task.sleep(nanoseconds: 220_000_000) }
+                    guard !Task.isCancelled else { return }
+                    withAnimation(previewAnimation) { horizontal.scrollTo(expandedPoster) }
+                }
+                .task(id: keyboardPoster) {
+                    if let keyboardPoster, keyboardPoster.section == section { horizontal.scrollTo(keyboardPoster) }
+                }
+            }
             if watching, let media = currentHero, let entry = store.library[media.id] {
                 let state = WatchHistory.state(entry)
                 let offset = Double(state.int("timeOffset")) / 1000
@@ -233,18 +323,92 @@ struct BrowseScreen: View {
         }
     }
 
-    private func posterButton(_ media: Media, width: CGFloat, watching: Bool = false, row: CatalogRow? = nil) -> some View {
+    private func handleShelfKeyboard(_ key: PosterKey, using vertical: ScrollViewProxy) -> Bool {
+        var sections: [PosterSection] = browseRows.prefix(18).map { .catalog($0.id) }
+        if store.tab == .home && !store.continueWatching.isEmpty { sections.insert(.continuing, at: 0) }
+        guard let first = sections.first, let item = posterItems(in: first).first else { return false }
+        return handlePosterKeyboard(key, first: PosterLocation(section: first, key: item.key)) { current, direction in
+            guard let row = sections.firstIndex(of: current.section) else { return nil }
+            if direction == .left || direction == .right {
+                return adjacentPoster(to: current, by: direction == .left ? -1 : 1)
+            }
+            let nextRow = row + (direction == .up ? -1 : 1)
+            guard sections.indices.contains(nextRow) else { return nil }
+            let oldItems = posterItems(in: current.section)
+            let column = oldItems.firstIndex { $0.key == current.key } ?? 0
+            let section = sections[nextRow]
+            let items = posterItems(in: section)
+            guard let item = items.indices.contains(column) ? items[column] : items.last else { return nil }
+            return PosterLocation(section: section, key: item.key)
+        } reveal: { location in
+            if keyboardPoster?.section != location.section { vertical.scrollTo(location.section) }
+        }
+    }
+
+    private func handlePosterKeyboard(_ key: PosterKey, first: PosterLocation,
+                                      move: (PosterLocation, PosterKey) -> PosterLocation?,
+                                      reveal: (PosterLocation) -> Void) -> Bool {
+        guard store.detail == nil, store.playback == nil, store.sheet == nil, !searchFocused else { return false }
+        switch key {
+        case .tab:
+            keyboardPoster = nil
+            return false
+        case .activate:
+            guard let keyboardPoster, let media = media(at: keyboardPoster) else { return false }
+            store.show(media)
+        default:
+            let current = highlightedPoster.flatMap { media(at: $0) != nil ? $0 : nil }
+            let target = current.map { move($0, key) ?? $0 } ?? first
+            reveal(target)
+            selectWithKeyboard(target)
+            if nativePosterFocus != nil { nativePosterFocus = target }
+        }
+        return true
+    }
+
+    private func selectWithKeyboard(_ location: PosterLocation) {
+        preferPointer = false
+        keyboardPoster = location
+    }
+
+    private func adjacentPoster(to current: PosterLocation, by step: Int) -> PosterLocation? {
+        let items = posterItems(in: current.section)
+        guard let index = items.firstIndex(where: { $0.key == current.key }), items.indices.contains(index + step) else { return nil }
+        return PosterLocation(section: current.section, key: items[index + step].key)
+    }
+
+    private func posterButton(_ media: Media, at location: PosterLocation, width: CGFloat, previewLimit: CGFloat,
+                              gridX: CGFloat? = nil, watching: Bool = false, row: CatalogRow? = nil) -> some View {
         let state = WatchHistory.state(store.library[media.id])
         let duration = state.int("duration")
         let progress = watching && duration > 0 ? Double(state.int("timeOffset")) / Double(duration) : 0
         let badge: String? = watching && store.preferences.showEpisodeBadges && state.int("timeOffset") == 1 ? "+1" : nil
+        let isExpanded = expandedPoster == location && media.canExpandPoster
+        let height = Poster.height(for: media, width: width)
+        let previewWidth = isExpanded ? min(height * 16 / 9, previewLimit) : nil
+        let shift = -max(0, (gridX ?? 0) + (previewWidth ?? width) - previewLimit)
+        let focused = highlightedPoster.map { $0 == location } ?? ((hero ?? defaultHero)?.key == media.key)
         return Button {
             store.show(media)
         } label: {
-            Poster(media: media, width: width, focused: (hero ?? defaultHero)?.key == media.key, progress: progress, badge: badge)
+            Poster(media: media, width: width, focused: focused, progress: progress, badge: badge,
+                   previewWidth: previewWidth, previewDetails: expandedHero?.key == media.key ? expandedHero : nil)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { hovering in if hovering { hero = media; expandedHero = nil } }
+        .frame(width: previewWidth ?? width, height: height)
+        .contentShape(Rectangle())
+        .focusable()
+        .focused($nativePosterFocus, equals: location)
+        .onHover { hovering in
+            if hovering {
+                hoveredPoster = location
+                preferPointer = true
+            } else if hoveredPoster == location {
+                hoveredPoster = nil
+            }
+        }
+        .onDisappear { if hoveredPoster == location { hoveredPoster = nil } }
         .contextMenu {
             Button("Open Title") { store.show(media) }
             Button(store.isSaved(media) ? "Remove from My Alder…" : "Add to My Alder") {
@@ -257,6 +421,9 @@ struct BrowseScreen: View {
                 }
             }
         }
+        .offset(x: shift)
+        .frame(width: gridX == nil ? nil : width, alignment: .leading)
+        .zIndex(isExpanded ? 1 : 0)
     }
 
     private var discoverCatalogs: [Catalog] {
@@ -418,6 +585,7 @@ struct BrowseScreen: View {
                 Image(systemName: "magnifyingglass").foregroundColor(Theme.gold)
                 TextField("Search movies, shows and anime", text: $query)
                     .textFieldStyle(.plain).font(Theme.body(16 * scale)).focused($searchFocused)
+                    .onSubmit { searchFocused = false }
                 if !query.isEmpty {
                     Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundColor(Theme.quiet) }.buttonStyle(.plain)
                 }
@@ -484,15 +652,81 @@ struct BrowseScreen: View {
         let count = width > 1300 ? 7 : width > 920 ? 6 : 5
         let gap = 13 * scale
         let posterWidth = max(56, (width - margin * 2 - CGFloat(count - 1) * gap) / CGFloat(count))
-        return ScrollView {
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(posterWidth), spacing: gap), count: count), spacing: gap * 1.6) {
-                ForEach(items, id: \.key) { media in posterButton(media, width: posterWidth) }
+        let contentWidth = CGFloat(count) * posterWidth + CGFloat(count - 1) * gap
+        let section = PosterSection.grid(store.tab)
+        return ScrollViewReader { scroll in
+            ScrollView {
+                LazyVGrid(columns: Array(repeating: GridItem(.fixed(posterWidth), spacing: gap), count: count), spacing: gap * 1.6) {
+                    ForEach(Array(items.enumerated()), id: \.element.key) { index, media in
+                        let location = PosterLocation(section: section, key: media.key)
+                        let columnX = CGFloat(index % count) * (posterWidth + gap)
+                        posterButton(media, at: location, width: posterWidth, previewLimit: contentWidth, gridX: columnX)
+                            .id(location)
+                    }
+                }
+                .padding(.horizontal, margin)
+                .padding(.top, 9)
+                .padding(.bottom, 25)
+                if let more { Button(busy ? "Loading…" : "Load More", action: more).buttonStyle(GlassButtonStyle()).disabled(busy).padding(.bottom, 24) }
             }
-            .padding(.horizontal, margin)
-            .padding(.top, 9)
-            .padding(.bottom, 25)
-            if let more { Button(busy ? "Loading…" : "Load More", action: more).buttonStyle(GlassButtonStyle()).disabled(busy).padding(.bottom, 24) }
-        }.scrollIndicators(.hidden)
+            .scrollIndicators(.hidden)
+            .focusSection()
+            .background(PosterKeyboardInput { key in
+                guard let first = items.first else { return false }
+                return handlePosterKeyboard(key, first: PosterLocation(section: section, key: first.key)) { current, direction in
+                    let steps: [PosterKey: Int] = [.left: -1, .right: 1, .up: -count, .down: count]
+                    guard let step = steps[direction] else { return nil }
+                    return adjacentPoster(to: current, by: step)
+                } reveal: { location in scroll.scrollTo(location) }
+            })
+        }
+    }
+}
+
+private enum PosterKey {
+    case left, right, up, down, activate, tab
+
+    init?(_ event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        switch event.keyCode {
+        case 48 where modifiers.isEmpty || modifiers == .shift: self = .tab
+        case 123 where modifiers.isEmpty: self = .left
+        case 124 where modifiers.isEmpty: self = .right
+        case 125 where modifiers.isEmpty: self = .down
+        case 126 where modifiers.isEmpty: self = .up
+        case 36, 49, 76:
+            guard modifiers.isEmpty else { return nil }
+            self = .activate
+        default: return nil
+        }
+    }
+}
+
+private struct PosterKeyboardInput: NSViewRepresentable {
+    let handle: (PosterKey) -> Bool
+
+    final class Coordinator {
+        var handle: ((PosterKey) -> Bool)?
+        var monitor: Any?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        let coordinator = context.coordinator
+        coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak view, weak coordinator] event in
+            guard let window = view?.window, window === event.window, !(window.firstResponder is NSTextView),
+                  let key = PosterKey(event), coordinator?.handle?(key) == true else { return event }
+            return nil
+        }
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) { context.coordinator.handle = handle }
+
+    static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
+        if let monitor = coordinator.monitor { NSEvent.removeMonitor(monitor) }
     }
 }
 
