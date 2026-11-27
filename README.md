@@ -8,7 +8,7 @@ Open [Alder.app](dist/Alder.app). The app starts with a local Guest profile and 
 
 Select **Live** beside Movies to browse and play channels from compatible Stremio add-ons. Open **Add-ons** from the Live screen to install a channel manifest.
 
-Hover over a movie or show poster or select it with the arrow keys to open a wide preview. Click the card or press Return to open its title page. **Play** selects a source, and the Sources button opens the full list. Use **⌘O** to open a local video, **⌘,** for Settings, and **⌘R** to refresh catalogs. In the player, Space toggles playback, and the left and right arrows seek ten seconds.
+Hover over a movie, show, or live channel card or select it with the arrow keys to open a wide preview. Click the card or press Return to open its title page. **Play** selects a source, and the Sources button opens the full list. Use **⌘O** to open a local video, **⌘,** for Settings, and **⌘R** to refresh catalogs. In the player, Space toggles playback, and the left and right arrows seek ten seconds.
 
 ## Playback
 

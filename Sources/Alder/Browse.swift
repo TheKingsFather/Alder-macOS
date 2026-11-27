@@ -281,8 +281,12 @@ struct BrowseScreen: View {
 
     private func shelf(_ name: String, items: [Media], section: PosterSection, viewport: CGFloat,
                        watching: Bool = false, row: CatalogRow? = nil) -> some View {
-        let width = (store.preferences.posterSize == "Large" ? 110 : store.preferences.posterSize == "Small" ? 78 : 93) * scale
-        let limit = max(width, viewport - margin * 2)
+        let widths: (poster: CGFloat, channel: CGFloat)
+        switch store.preferences.posterSize {
+        case "Large": widths = (110, 192)
+        case "Small": widths = (78, 144)
+        default: widths = (93, 168)
+        }
         return VStack(alignment: .leading, spacing: 7 * scale) {
             Caps(name).padding(.horizontal, margin)
             ScrollViewReader { horizontal in
@@ -290,6 +294,8 @@ struct BrowseScreen: View {
                     LazyHStack(spacing: 12 * scale) {
                         ForEach(items, id: \.key) { media in
                             let location = PosterLocation(section: section, key: media.key)
+                            let width = (media.isLive ? widths.channel : widths.poster) * scale
+                            let limit = max(width, viewport - margin * 2)
                             posterButton(media, at: location, width: width, previewLimit: limit, watching: watching, row: row)
                                 .id(location)
                         }

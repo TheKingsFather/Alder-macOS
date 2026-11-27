@@ -272,17 +272,19 @@ struct Poster: View {
     var previewDetails: Media?
 
     static func height(for media: Media, width: CGFloat) -> CGFloat {
-        width * (media.isLive ? (media.shape == "landscape" ? 0.6 : 1) : 1.5)
+        width * (media.isLive ? 0.75 : 1.5)
     }
 
     var body: some View {
         let height = Self.height(for: media, width: width)
+        let showsLiveArtwork = media.isLive && previewWidth != nil
         ZStack(alignment: .bottomLeading) {
             Theme.placeholder
-            portrait
-                .frame(width: width, height: height)
+            restingArt
+                .frame(width: showsLiveArtwork ? previewWidth : width, height: showsLiveArtwork ? height * 0.62 : height)
+                .frame(height: height, alignment: .top)
                 .clipped()
-                .opacity(previewWidth == nil ? 1 : 0)
+                .opacity(previewWidth == nil || showsLiveArtwork ? 1 : 0)
             if previewWidth != nil {
                 previewArtwork
                     .transition(.opacity)
@@ -311,25 +313,30 @@ struct Poster: View {
         .accessibilityLabel(media.name)
     }
 
-    private var portrait: some View {
-        ZStack {
-            Text(media.name).font(Theme.serif(width * 0.19)).multilineTextAlignment(.center)
-                .lineLimit(4).padding(9).frame(maxWidth: .infinity, maxHeight: .infinity)
-            Artwork(url: media.poster ?? media.background, fit: media.isLive)
+    private var restingArt: some View {
+        let image = media.poster ?? (media.isLive ? media.logo : nil) ?? media.background
+        return AsyncImage(url: image, transaction: Transaction(animation: .easeIn(duration: 0.18))) { phase in
+            if let artwork = phase.image {
+                artwork.resizable().aspectRatio(contentMode: media.isLive ? .fit : .fill)
+            } else if previewWidth == nil {
+                Text(media.name).font(Theme.serif(min(32, width * 0.19))).multilineTextAlignment(.center)
+                    .lineLimit(4).padding(9).frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
+        .accessibilityHidden(true)
     }
 
     private var previewArtwork: some View {
         let details = previewDetails ?? media
         let backdrop = details.previewArtwork ?? media.previewArtwork
-        let logo = details.logo ?? media.logo
+        let logo = media.isLive ? nil : details.logo ?? media.logo
         return GeometryReader { area in
             ZStack(alignment: .bottomLeading) {
                 AsyncImage(url: backdrop, transaction: Transaction(animation: .easeOut(duration: 0.18))) { phase in
                     if let artwork = phase.image {
                         artwork.resizable().scaledToFill()
                             .frame(width: area.size.width, height: area.size.height).clipped()
-                    } else {
+                    } else if !media.isLive {
                         Artwork(url: media.poster ?? details.poster, fit: true)
                             .frame(width: area.size.width, height: area.size.height)
                     }

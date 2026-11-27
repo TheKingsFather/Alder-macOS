@@ -63,7 +63,7 @@ struct Media: Identifiable {
     var isSeries: Bool { !isLive && (type == "series" || type == "anime" || !episodes.isEmpty) }
     var isLive: Bool { isLiveMediaType(type) || record.object("behaviorHints").flag("isLive") }
     var previewArtwork: URL? { record.web("landscapePoster") ?? background ?? record.web("backdrop") }
-    var canExpandPoster: Bool { !isLive && shape != "landscape" && (type == "movie" || isSeries) }
+    var canExpandPoster: Bool { isLive || (shape != "landscape" && (type == "movie" || isSeries)) }
     var episodeOrder: [Episode] { episodes.filter { $0.season != 0 } + episodes.filter { $0.season == 0 } }
 
     init?(_ json: JSON, defaultType: String? = nil, defaultID: String? = nil) {
