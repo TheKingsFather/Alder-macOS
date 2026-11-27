@@ -133,7 +133,13 @@ struct ProfilesScreen: View {
         } else if store.signingIn {
             ProgressView().controlSize(.small)
         } else if store.profile.linked {
-            Label("Stremio connected", systemImage: "checkmark.circle.fill").foregroundColor(Theme.gold).font(Theme.body(13))
+            if store.needsStremioKeychainAccess {
+                Text("Stremio sync needs Keychain access.").font(Theme.body(12)).foregroundColor(Theme.quiet)
+                Button("Retry Keychain Access", action: { store.retryStremioKeychainAccess() })
+                    .buttonStyle(GlassButtonStyle(primary: true))
+            } else {
+                Label("Stremio connected", systemImage: "checkmark.circle.fill").foregroundColor(Theme.gold).font(Theme.body(13))
+            }
         } else {
             Button("Connect Stremio") { store.signIn() }.buttonStyle(GlassButtonStyle(primary: true))
             Text("Sync your add-ons, list, and watch progress.").font(Theme.body(12)).foregroundColor(Theme.quiet)
@@ -340,6 +346,9 @@ struct SettingsScreen: View {
                 Text("Stremio account").font(Theme.body(13, weight: .medium))
                 Spacer()
                 if store.profile.linked {
+                    if store.needsStremioKeychainAccess {
+                        Button("Retry Keychain Access", action: { store.retryStremioKeychainAccess() }).buttonStyle(GlassButtonStyle())
+                    }
                     Button("Disconnect…") { signOut = true }.buttonStyle(GlassButtonStyle())
                 } else {
                     Button("Connect…") {

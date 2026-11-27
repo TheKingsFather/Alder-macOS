@@ -94,6 +94,7 @@ final class AlderStore: ObservableObject {
     @Published private(set) var deviceLink: DeviceLink?
     @Published private(set) var signingIn = false
     @Published private(set) var metadataRevision = UUID()
+    @Published private var accountsNeedingKeychainAccess: Set<UUID> = []
     @Published var message: String?
 
     private(set) var catalogs: [Catalog] = []
@@ -135,6 +136,7 @@ final class AlderStore: ObservableObject {
     var profile: Profile { profiles.first { $0.id == selected } ?? profiles[0] }
     var preferences: Preferences { profile.preferences }
     var canDismissProfiles: Bool { !lockedAtLaunch }
+    var needsStremioKeychainAccess: Bool { accountsNeedingKeychainAccess.contains(selected) }
     var tmdb: TMDB? {
         get async {
             let id = selected
@@ -233,12 +235,28 @@ final class AlderStore: ObservableObject {
     }
 
     private func accountKey(for id: UUID) async -> String? {
-        if let read = accountKeyReads[id] { return await read.value }
-        let read = Task { await Keychain.readInBackground("auth-\(id)") }
-        accountKeyReads[id] = read
+        guard profiles.contains(where: { $0.id == id && $0.linked }) else { return nil }
+        let read: Task<String?, Never>
+        if let existing = accountKeyReads[id] {
+            read = existing
+        } else {
+            // Keep the result for this app session, including when access was declined.
+            read = Task { await Keychain.readInBackground("auth-\(id)") }
+            accountKeyReads[id] = read
+        }
         let key = await read.value
-        accountKeyReads[id] = nil
+        guard accountKeyReads[id] == read else { return nil }
+        if key == nil, !accountsNeedingKeychainAccess.contains(id) {
+            accountsNeedingKeychainAccess.insert(id)
+        }
         return key
+    }
+
+    func retryStremioKeychainAccess() {
+        guard profile.linked, needsStremioKeychainAccess else { return }
+        accountKeyReads[selected] = nil
+        accountsNeedingKeychainAccess.remove(selected)
+        refresh()
     }
 
     private func loadLinkedAccount(for id: UUID, linked: Bool) async -> (key: String, addons: [Addon]?, library: [JSON]?)? {
@@ -375,6 +393,8 @@ final class AlderStore: ObservableObject {
                         try Task.checkCancellation()
                         guard id == selected else { return }
                         try Keychain.write("auth-\(id)", key)
+                        accountKeyReads[id] = Task { key }
+                        accountsNeedingKeychainAccess.remove(id)
                         updateProfile { $0.linked = true }
                         refresh()
                         return
@@ -395,6 +415,8 @@ final class AlderStore: ObservableObject {
 
     func signOut() {
         Keychain.delete("auth-\(selected)")
+        accountKeyReads[selected] = nil
+        accountsNeedingKeychainAccess.remove(selected)
         syncTasks[selected]?.cancel()
         pending = [:]
         persistLibrary()
