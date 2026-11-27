@@ -10,7 +10,7 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 for arch in x86_64 arm64; do
     xcrun --sdk macosx swiftc -O -swift-version 5 -parse-as-library \
         -target "$arch-apple-macosx13.0" -sdk "$sdk" -I Sources/CZlib \
-        Sources/Alder/*.swift -Xlinker -rpath -Xlinker /Applications/VLC.app/Contents/MacOS/lib -o "$staging/Alder-$arch"
+        Sources/Alder/*.swift -o "$staging/Alder-$arch"
 done
 lipo -create "$staging/Alder-x86_64" "$staging/Alder-arm64" -output "$app/Contents/MacOS/Alder"
 cp Resources/Info.plist "$app/Contents/"
@@ -25,7 +25,7 @@ for size in 16 32 128 256 512; do
     sips -z "$retina" "$retina" Resources/alder_play_store_icon_512.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Alder.icns"
-codesign --force --sign - "$app"
+codesign --force --sign - --options runtime --entitlements scripts/Alder.entitlements "$app"
 codesign --verify --strict "$app"
 if [[ -e dist/Alder.app ]]; then
     mv dist/Alder.app "$staging/previous.app"

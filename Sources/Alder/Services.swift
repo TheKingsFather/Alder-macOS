@@ -28,21 +28,58 @@ struct IntroSegment {
     let start, end: Double
 }
 
+private final class RedirectPolicy: NSObject, URLSessionTaskDelegate {
+    let followsRedirects: Bool
+
+    init(followsRedirects: Bool) { self.followsRedirects = followsRedirects }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard followsRedirects, let original = task.originalRequest?.url,
+              let destination = webURL(request.url?.absoluteString) else { completionHandler(nil); return }
+        if isLoopback(original) {
+            guard original.scheme == destination.scheme, original.host == destination.host, original.port == destination.port
+            else { completionHandler(nil); return }
+        } else if isLoopback(destination) {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
 enum Service {
     static let cinemeta = URL(string: "https://v3-cinemeta.strem.io/manifest.json")!
     static let api = URL(string: "https://api.strem.io/api/")!
     static let localServer = URL(string: "http://127.0.0.1:11470")!
-    static let network: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.urlCache = URLCache(memoryCapacity: 32_000_000, diskCapacity: 180_000_000)
+    static let network = session(cache: URLCache(memoryCapacity: 32_000_000, diskCapacity: 0), followsRedirects: true)
+    private static let accountNetwork = session(cache: nil, followsRedirects: false)
+    private static let accountHosts: Set<String> = ["api.strem.io", "link.stremio.com", "api.themoviedb.org"]
+
+    private static func session(cache: URLCache?, followsRedirects: Bool) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = cache
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.httpAdditionalHeaders = ["User-Agent": "Alder/1.4 (macOS)"]
-        return URLSession(configuration: config)
-    }()
+        return URLSession(configuration: config, delegate: RedirectPolicy(followsRedirects: followsRedirects), delegateQueue: nil)
+    }
 
-    static func json(_ url: URL, body: JSON? = nil, timeout: Double = 15, cache: Bool = true,
-                     headers: [String: String] = [:]) async throws -> JSON {
+    static func json(_ url: URL, body: JSON? = nil, timeout: Double = 15, cache: Bool = true) async throws -> JSON {
+        guard webURL(url.absoluteString) != nil else { throw ServiceError("This address requires a secure connection.") }
+        return try await fetchJSON(url, body: body, timeout: timeout, cache: cache, session: network)
+    }
+
+    static func accountJSON(_ url: URL, body: JSON? = nil, timeout: Double = 15, headers: [String: String] = [:]) async throws -> JSON {
+        guard webURL(url.absoluteString) != nil, url.scheme == "https", url.port == nil || url.port == 443,
+              let host = url.host, accountHosts.contains(host) else {
+            throw ServiceError("The account service address could not be verified.")
+        }
+        return try await fetchJSON(url, body: body, timeout: timeout, cache: false, headers: headers, session: accountNetwork)
+    }
+
+    private static func fetchJSON(_ url: URL, body: JSON?, timeout: Double, cache: Bool,
+                                  headers: [String: String] = [:], session: URLSession) async throws -> JSON {
         var request = URLRequest(url: url, cachePolicy: cache && body == nil ? .useProtocolCachePolicy : .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
@@ -51,7 +88,7 @@ enum Service {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let (data, response) = try await network.data(for: request)
+        let (data, response) = try await session.data(for: request)
         let object = (try? JSONSerialization.jsonObject(with: data)) as? JSON
         if let failure = object?["error"] as? JSON {
             throw APIError(code: failure.int("code"), message: failure.text("message") ?? "The service returned an error.")
@@ -72,34 +109,37 @@ enum Service {
     }
 
     static func addons(_ key: String) async throws -> [Addon] {
-        let answer = try await json(api.appendingPathComponent("addonCollectionGet"),
-                                    body: ["type": "AddonCollectionGet", "authKey": key, "update": true])
+        let answer = try await accountJSON(api.appendingPathComponent("addonCollectionGet"),
+                                           body: ["type": "AddonCollectionGet", "authKey": key, "update": true])
         return answer.object("result").objects("addons").compactMap(Addon.init)
     }
 
     static func library(_ key: String, ids: [String] = []) async throws -> [JSON] {
-        let answer = try await json(api.appendingPathComponent("datastoreGet"),
-                                    body: ["authKey": key, "collection": "libraryItem", "ids": ids, "all": ids.isEmpty])
+        let answer = try await accountJSON(api.appendingPathComponent("datastoreGet"),
+                                           body: ["authKey": key, "collection": "libraryItem", "ids": ids, "all": ids.isEmpty])
         guard let rows = answer["result"] as? [JSON] else { throw ServiceError("Stremio did not return a library.") }
         return rows
     }
 
     static func saveLibrary(_ rows: [JSON], key: String) async throws {
-        _ = try await json(api.appendingPathComponent("datastorePut"),
-                           body: ["authKey": key, "collection": "libraryItem", "changes": rows])
+        _ = try await accountJSON(api.appendingPathComponent("datastorePut"),
+                                  body: ["authKey": key, "collection": "libraryItem", "changes": rows])
     }
 
     static func startSignIn() async throws -> DeviceLink {
-        let answer = try await json(URL(string: "https://link.stremio.com/api/v2/create?type=Create")!, cache: false)
+        let answer = try await accountJSON(URL(string: "https://link.stremio.com/api/v2/create?type=Create")!)
         let result = answer.object("result")
-        guard let code = result.text("code"), let url = result.web("link") else { throw ServiceError("Stremio did not return a sign-in code.") }
+        guard let code = result.text("code"), let url = result.web("link"), url.scheme == "https",
+              url.host == "link.stremio.com", url.port == nil || url.port == 443 else {
+            throw ServiceError("Stremio did not return a valid sign-in link.")
+        }
         return DeviceLink(code: code, url: url)
     }
 
     static func checkSignIn(_ code: String) async throws -> String? {
         var url = URLComponents(string: "https://link.stremio.com/api/v2/read")!
         url.queryItems = [URLQueryItem(name: "type", value: "Read"), URLQueryItem(name: "code", value: code)]
-        do { return try await json(url.url!, cache: false).object("result").text("authKey") }
+        do { return try await accountJSON(url.url!).object("result").text("authKey") }
         catch let error as APIError where error.code == 101 { return nil }
     }
 
@@ -179,6 +219,7 @@ enum Service {
     }
 
     static func subtitles(_ item: Media, video: String, source: Source, addons: [Addon]) async -> [Subtitle] {
+        guard source.url?.isFileURL != true else { return [] }
         var extras: [String: String] = [:]
         extras["filename"] = source.filename
         if source.size > 0 { extras["videoSize"] = String(source.size) }
@@ -196,6 +237,21 @@ enum Service {
             for await response in group { tracks.append(contentsOf: response) }
             return unique(tracks, by: \.id)
         }
+    }
+
+    static func subtitleData(_ url: URL) async throws -> Data {
+        guard webURL(url.absoluteString) != nil else { throw ServiceError("The subtitle address requires a secure connection.") }
+        let (bytes, response) = try await network.bytes(from: url)
+        let limit = 8_000_000
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              response.expectedContentLength < Int64(limit) else { throw ServiceError("The subtitle file could not be opened.") }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < limit - 1 else { throw ServiceError("The subtitle file is too large.") }
+            data.append(byte)
+        }
+        guard !data.isEmpty else { throw ServiceError("The subtitle file could not be opened.") }
+        return data
     }
 
     static func torrent(_ source: Source) async throws -> URL {
@@ -263,7 +319,10 @@ enum Keychain {
         }
     }
 
-    static func delete(_ key: String) {
-        SecItemDelete(query(key) as CFDictionary)
+    static func delete(_ key: String) throws {
+        let status = SecItemDelete(query(key) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw ServiceError("macOS Keychain could not remove this profile’s credential.")
+        }
     }
 }

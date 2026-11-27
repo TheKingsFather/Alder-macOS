@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import AVKit
+import Security
 import SwiftUI
 
 struct VideoTrack: Identifiable {
@@ -146,12 +147,16 @@ final class VLCVideo: VideoEngine {
     private var trackReadAllowed = false
     var view: NSView { surface }
 
-    init?() {
-        guard let library = VLCLibrary.shared,
-              let create = library.load("libvlc_new", Create.self),
+    static func make() async -> VLCVideo? {
+        guard let library = await VLCLibrary.shared.value, !Task.isCancelled else { return nil }
+        return VLCVideo(library: library)
+    }
+
+    private init?(library: VLCLibrary) {
+        guard let create = library.load("libvlc_new", Create.self),
               let makePlayer = library.load("libvlc_media_player_new", MakePlayer.self),
               let setView = library.load("libvlc_media_player_set_nsobject", SetView.self) else { return nil }
-        let arguments = ["--quiet", "--no-video-title-show", "--no-osd", "--no-keyboard-events", "--no-mouse-events", "--vout=macosx"]
+        let arguments = ["--ignore-config", "--quiet", "--no-video-title-show", "--no-osd", "--no-keyboard-events", "--no-mouse-events", "--vout=macosx"]
         let strings = arguments.map { strdup($0).map { UnsafePointer($0) } }
         defer { strings.forEach { if let pointer = $0 { free(UnsafeMutablePointer(mutating: pointer)) } } }
         guard let instance = strings.withUnsafeBufferPointer({ create(Int32($0.count), $0.baseAddress) }) else { return nil }
@@ -280,17 +285,43 @@ final class VLCVideo: VideoEngine {
     private typealias AddSlave = @convention(c) (OpaquePointer?, Int32, UnsafePointer<CChar>?, Bool) -> Int32
 }
 
+enum TrustedPlayer {
+    static func verifiedBundle(for choice: PlayerChoice) -> URL? {
+        let identifier: String
+        let team: String
+        switch choice {
+        case .vlc: (identifier, team) = ("org.videolan.vlc", "75GAHG3SZQ")
+        case .iina: (identifier, team) = ("com.colliderli.iina", "67CQ77V27R")
+        case .alder: return nil
+        }
+        let bundle = (NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier)
+            ?? URL(fileURLWithPath: "/Applications/\(choice.rawValue).app")).resolvingSymlinksInPath()
+        let rule = """
+            anchor apple generic and identifier "\(identifier)" and certificate leaf[subject.OU] = "\(team)" \
+            and certificate leaf[field.1.2.840.113635.100.6.1.13] exists
+            """
+        let flags = SecCSFlags(rawValue: kSecCSCheckNestedCode | kSecCSStrictValidate)
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        guard SecStaticCodeCreateWithPath(bundle as CFURL, [], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess, let requirement,
+              SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess else { return nil }
+        return bundle
+    }
+}
+
 private final class VLCLibrary: @unchecked Sendable {
-    static let shared = VLCLibrary()
+    static let shared = Task.detached(priority: .userInitiated) { VLCLibrary() }
     private let handle: UnsafeMutableRawPointer
 
     private init?() {
-        let bundle = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "org.videolan.vlc")
-            ?? URL(fileURLWithPath: "/Applications/VLC.app")
+        guard let bundle = TrustedPlayer.verifiedBundle(for: .vlc) else { return nil }
         let root = bundle.appendingPathComponent("Contents/MacOS").path
-        guard FileManager.default.isReadableFile(atPath: root + "/lib/libvlc.5.dylib") else { return nil }
-        _ = dlopen(root + "/lib/libvlccore.9.dylib", RTLD_NOW | RTLD_GLOBAL)
-        guard let handle = dlopen(root + "/lib/libvlc.5.dylib", RTLD_NOW | RTLD_LOCAL) else { return nil }
+        guard let core = dlopen(root + "/lib/libvlccore.9.dylib", RTLD_NOW | RTLD_GLOBAL) else { return nil }
+        guard let handle = dlopen(root + "/lib/libvlc.5.dylib", RTLD_NOW | RTLD_LOCAL) else {
+            dlclose(core)
+            return nil
+        }
         self.handle = handle
         setenv("VLC_PLUGIN_PATH", root + "/plugins", 1)
     }

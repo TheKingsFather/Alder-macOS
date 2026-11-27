@@ -24,6 +24,6 @@
     </array>
     <key>NSHumanReadableCopyright</key><string>Alder © 2026 aradhyas8. Unofficial macOS port under GPL-3.0.</string>
     <key>NSAppTransportSecurity</key>
-    <dict><key>NSAllowsArbitraryLoads</key><true/></dict>
+    <dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict>
 </plist>

@@ -8,6 +8,8 @@ Open [Alder.app](dist/Alder.app). The app starts with a local Guest profile and 
 
 Select **Live** beside Movies to browse and play channels from compatible Stremio add-ons. Open **Add-ons** from the Live screen to install a channel manifest.
 
+Use HTTPS URLs for remote add-ons and streams. HTTP URLs are supported for services running on the same Mac, including Stremio’s local streaming service.
+
 Hover over a movie, show, or live channel card or select it with the arrow keys to open a wide preview. Click the card or press Return to open its title page. **Play** selects a source, and the Sources button opens the full list. Use **⌘O** to open a local video, **⌘,** for Settings, and **⌘R** to refresh catalogs. In the player, Space toggles playback, and the left and right arrows seek ten seconds.
 
 ## Playback
@@ -23,7 +25,7 @@ Discover uses your installed add-on catalogs by default. Enter a TMDB API read a
 
 ## Build
 
-Run **./scripts/build-app.sh** from this directory with Apple’s Command Line Tools installed. The script builds both architectures, creates the app bundle, and ad-hoc signs **dist/Alder.app**. This is a local build, without Developer ID signing or notarization.
+Run **./scripts/build-app.sh** from this directory with Apple’s Command Line Tools installed. The script builds both architectures and signs **dist/Alder.app** for local use with the hardened runtime. Alder verifies the publisher and bundle signatures of installed VLC and IINA before using them. The build has a library validation exception for embedded VLC. Distribution through Gatekeeper requires Developer ID signing and notarization.
 
 ## Upstream and platform differences
 

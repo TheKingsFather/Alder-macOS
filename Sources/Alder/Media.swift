@@ -18,9 +18,15 @@ extension Dictionary where Key == String, Value == Any {
 }
 
 func webURL(_ text: String?) -> URL? {
-    guard let text, let url = URL(string: text), url.host != nil,
-          ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+    guard let text, let url = URL(string: text), let host = url.host, !host.isEmpty,
+          url.user == nil, url.password == nil else { return nil }
+    let scheme = url.scheme?.lowercased()
+    guard scheme == "https" || (scheme == "http" && isLoopback(url)) else { return nil }
     return url
+}
+
+func isLoopback(_ url: URL) -> Bool {
+    ["localhost", "127.0.0.1", "::1", "[::1]"].contains(url.host?.lowercased() ?? "")
 }
 
 func timestamp() -> String {
@@ -148,7 +154,7 @@ struct Source: Identifiable {
     let subtitles: [Subtitle]
     let cam: Bool
 
-    init?(_ json: JSON, addon: String) {
+    init?(_ json: JSON, addon: String, localFile: URL? = nil) {
         let rawURL = json.text("url")
         let components = rawURL.flatMap(URLComponents.init(string:))
         let magnet = components?.scheme?.lowercased() == "magnet" ? components : nil
@@ -156,7 +162,7 @@ struct Source: Identifiable {
             .first { $0.name == "xt" && $0.value?.hasPrefix("urn:btih:") == true }?.value?
             .replacingOccurrences(of: "urn:btih:", with: "")
         hash = candidate?.range(of: "^[0-9a-fA-F]{40}$", options: .regularExpression) != nil ? candidate?.lowercased() : nil
-        url = webURL(rawURL) ?? (rawURL?.hasPrefix("file:") == true && addon == "Local file" ? URL(string: rawURL!) : nil)
+        url = webURL(rawURL) ?? localFile.flatMap { $0.isFileURL ? $0 : nil }
         external = json.web("externalUrl") ?? json.text("ytId").flatMap {
             var link = URLComponents(string: "https://www.youtube.com/watch")
             link?.queryItems = [URLQueryItem(name: "v", value: $0)]
@@ -171,7 +177,15 @@ struct Source: Identifiable {
         let hints = json.object("behaviorHints")
         filename = hints.text("filename")
         group = hints.text("bingeGroup")
-        headers = hints.object("proxyHeaders").object("request").compactMapValues { $0 as? String }
+        let reserved = ["connection", "content-length", "expect", "host", "proxy-authorization", "proxy-connection",
+                        "te", "trailer", "transfer-encoding", "upgrade"]
+        headers = hints.object("proxyHeaders").object("request").reduce(into: [:]) { headers, entry in
+            let (name, rawValue) = entry
+            guard name.range(of: #"\A[A-Za-z0-9!#$%&'*+.^_`|~-]+\z"#, options: .regularExpression) != nil,
+                  !reserved.contains(name.lowercased()), let value = rawValue as? String,
+                  value.utf8.allSatisfy({ $0 == 9 || ($0 >= 32 && $0 != 127) }) else { return }
+            headers[name] = value
+        }
         subtitles = json.objects("subtitles").compactMap { Subtitle($0, addon: addon) }
         let label = "\(name) \(description) \(filename ?? "")"
         height = [(2160, #"\b(2160p?|4k|uhd)\b"#), (1080, #"1080"#), (720, #"720"#), (576, #"576"#), (480, #"480"#)]

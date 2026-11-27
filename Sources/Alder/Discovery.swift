@@ -22,7 +22,7 @@ struct TMDB {
         var url = URLComponents(string: "https://api.themoviedb.org/3/\(path)")!
         let parameters = query.merging(["language": locale]) { first, _ in first }
         url.queryItems = parameters.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
-        return try await Service.json(url.url!, timeout: 8, headers: headers)
+        return try await Service.accountJSON(url.url!, timeout: 8, headers: headers)
     }
 
     func options(kind: String) async throws -> (genres: [LookupOption], providers: [LookupOption]) {

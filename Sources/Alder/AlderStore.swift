@@ -279,7 +279,7 @@ final class AlderStore: ObservableObject {
     func addAddon(_ address: String) async throws {
         let input = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = webURL(input.hasPrefix("stremio://") ? "https://" + input.dropFirst("stremio://".count) : input)
-        else { throw ServiceError("Enter the URL of a Stremio add-on manifest.") }
+        else { throw ServiceError("Enter an HTTPS add-on manifest URL. HTTP is available for add-ons on this Mac.") }
         let id = selected
         let addon = try await Service.manifest(url)
         guard selected == id else { return }
@@ -307,7 +307,7 @@ final class AlderStore: ObservableObject {
 
     func setMetadataToken(_ token: String) throws {
         let cleaned = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.isEmpty { Keychain.delete("tmdb-\(selected)") }
+        if cleaned.isEmpty { try Keychain.delete("tmdb-\(selected)") }
         else { try Keychain.write("tmdb-\(selected)", cleaned) }
         metadataRevision = UUID()
     }
@@ -360,7 +360,7 @@ final class AlderStore: ObservableObject {
         let key = "pin-\(selected)"
         if profile.locked, Keychain.read(key) != pinHash(oldPIN, id: selected) { throw ServiceError("The current PIN is incorrect.") }
         if pin.isEmpty {
-            Keychain.delete(key)
+            try Keychain.delete(key)
             updateProfile { $0.locked = false }
             return
         }
@@ -414,7 +414,8 @@ final class AlderStore: ObservableObject {
     }
 
     func signOut() {
-        Keychain.delete("auth-\(selected)")
+        do { try Keychain.delete("auth-\(selected)") }
+        catch { message = error.localizedDescription; return }
         accountKeyReads[selected] = nil
         accountsNeedingKeychainAccess.remove(selected)
         syncTasks[selected]?.cancel()
@@ -498,9 +499,9 @@ final class AlderStore: ObservableObject {
     }
 
     func openFile(_ url: URL) {
-        guard !lockedAtLaunch else { return }
+        guard !lockedAtLaunch, url.isFileURL else { return }
         guard let media = Media(["id": "local:" + url.path, "type": "other", "name": url.deletingPathExtension().lastPathComponent]),
-              let source = Source(["url": url.absoluteString, "name": url.lastPathComponent], addon: "Local file") else { return }
+              let source = Source(["name": url.lastPathComponent], addon: "Local file", localFile: url) else { return }
         playback = PlaybackRequest(media: media, episode: nil, sources: [source],
                                    offset: WatchHistory.resume(library[media.id], video: media.id))
         sheet = nil

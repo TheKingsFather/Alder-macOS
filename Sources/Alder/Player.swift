@@ -102,14 +102,15 @@ final class PlayerController: ObservableObject {
                 if settings.playerChoice != .alder {
                     let subtitle = await Service.subtitles(request.media, video: request.video, source: selected, addons: available).first
                     try Task.checkCancellation()
-                    try openExternally(url, choice: settings.playerChoice, subtitle: subtitle?.url, offset: offset)
+                    try await openExternally(url, choice: settings.playerChoice, subtitle: subtitle?.url, offset: offset)
                     closed = true
                     store.playback = nil
                     return
                 }
                 let transport: any VideoEngine
                 let preferredApple = useApple || selected.headers.keys.contains { !["referer", "user-agent"].contains($0.lowercased()) }
-                if !preferredApple, let vlc = VLCVideo() { transport = vlc } else { transport = AppleVideo() }
+                if !preferredApple, let vlc = await VLCVideo.make() { transport = vlc } else { transport = AppleVideo() }
+                try Task.checkCancellation()
                 engine = transport
                 transport.start(url: url, headers: selected.headers, settings: settings)
                 opened = Date()
@@ -127,10 +128,11 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    private func openExternally(_ url: URL, choice: PlayerChoice, subtitle: URL?, offset: Double) throws {
-        let identifier = choice == .iina ? "com.colliderli.iina" : "org.videolan.vlc"
-        guard let bundle = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) else {
-            throw ServiceError("\(choice.rawValue) is not installed on this Mac. Choose Alder in Settings → Streams to use the built-in player.")
+    private func openExternally(_ url: URL, choice: PlayerChoice, subtitle: URL?, offset: Double) async throws {
+        let bundle = await Task.detached(priority: .userInitiated) { TrustedPlayer.verifiedBundle(for: choice) }.value
+        try Task.checkCancellation()
+        guard let bundle else {
+            throw ServiceError("Alder could not verify \(choice.rawValue). Install an official copy or choose Alder in Settings → Streams.")
         }
         let process = Process()
         process.executableURL = bundle.appendingPathComponent(choice == .iina ? "Contents/MacOS/iina-cli" : "Contents/MacOS/VLC")
@@ -326,9 +328,7 @@ final class PlayerController: ObservableObject {
         let expected = ObjectIdentifier(engine)
         Task {
             do {
-                let (data, response) = try await Service.network.data(from: url)
-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                      !data.isEmpty, data.count < 8_000_000 else { throw ServiceError("The subtitle file could not be opened.") }
+                let data = try await Service.subtitleData(url)
                 let format = url.pathExtension.lowercased()
                 let file = FileManager.default.temporaryDirectory
                     .appendingPathComponent("AlderSub-\(UUID().uuidString)")
