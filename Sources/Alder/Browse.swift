@@ -490,7 +490,7 @@ struct BrowseScreen: View {
         if !next { grid = []; hero = nil }
         gridLoading = true
         defer { if discoverID == request && !Task.isCancelled { gridLoading = false } }
-        if let tmdb = store.tmdb {
+        if let tmdb = await store.tmdb {
             do {
                 let options = try await tmdb.options(kind: kind)
                 guard discoverID == request, !Task.isCancelled else { return }

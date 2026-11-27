@@ -203,6 +203,7 @@ struct SettingsScreen: View {
     @State private var address = ""
     @State private var installing = false
     @State private var tmdbToken = ""
+    @State private var hasTMDBToken = false
     @State private var nickname = ""
     @State private var oldPIN = ""
     @State private var newPIN = ""
@@ -409,7 +410,11 @@ struct SettingsScreen: View {
             HStack {
                 SecureField("TMDB API read access token", text: $tmdbToken).textFieldStyle(.roundedBorder)
                 Button("Save") { saveTMDB(tmdbToken) }.buttonStyle(GlassButtonStyle()).disabled(tmdbToken.isEmpty)
-                if store.tmdb != nil { Button("Remove") { saveTMDB("") }.buttonStyle(GlassButtonStyle()) }
+                if hasTMDBToken { Button("Remove") { saveTMDB("") }.buttonStyle(GlassButtonStyle()) }
+            }
+            .task(id: store.metadataRevision) {
+                let provider = await store.tmdb
+                if !Task.isCancelled { hasTMDBToken = provider != nil }
             }
             note("A TMDB token enables localized title details and Discover’s regional service filters. Streaming availability data from JustWatch.")
         }

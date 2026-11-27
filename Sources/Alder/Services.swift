@@ -228,6 +228,13 @@ enum Service {
 
 enum Keychain {
     private static let service = "local.alder.macos"
+    private static let readQueue = DispatchQueue(label: "local.alder.keychain-reads", qos: .userInitiated, attributes: .concurrent)
+
+    static func readInBackground(_ key: String) async -> String? {
+        await withCheckedContinuation { continuation in
+            readQueue.async { continuation.resume(returning: read(key)) }
+        }
+    }
 
     private static func query(_ key: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: key]

@@ -108,6 +108,7 @@ final class AlderStore: ObservableObject {
     private var sourceTask: Task<Void, Never>?
     private var linkTask: Task<Void, Never>?
     private var syncTasks: [UUID: Task<Void, Never>] = [:]
+    private var accountKeyReads: [UUID: Task<String?, Never>] = [:]
     private var started = false
     private var sourceMedia: Media?
     private var sourceEpisode: Episode?
@@ -135,8 +136,11 @@ final class AlderStore: ObservableObject {
     var preferences: Preferences { profile.preferences }
     var canDismissProfiles: Bool { !lockedAtLaunch }
     var tmdb: TMDB? {
-        guard let token = Keychain.read("tmdb-\(selected)") else { return nil }
-        return TMDB(token: token, language: preferences.metadataLanguage ?? "", region: Locale.current.region?.identifier ?? "US")
+        get async {
+            let id = selected
+            guard let token = await Keychain.readInBackground("tmdb-\(id)"), selected == id else { return nil }
+            return TMDB(token: token, language: preferences.metadataLanguage ?? "", region: Locale.current.region?.identifier ?? "US")
+        }
     }
     var tabs: [Tab] {
         let order = unique(preferences.tabOrder + Tab.allCases, by: \.id)
@@ -174,27 +178,28 @@ final class AlderStore: ObservableObject {
         if !started { start(); return }
         loadTask?.cancel()
         let id = selected
+        let linked = profile.linked
         let manual = (readJSON("addons", profile: id)["items"] as? [JSON] ?? []).compactMap(Addon.init)
         let cached = (readJSON("synced-addons", profile: id)["items"] as? [JSON] ?? []).compactMap(Addon.init)
-        let key = profile.linked ? Keychain.read("auth-\(id)") : nil
         loading = rows.isEmpty
         loadTask = Task {
-            async let remote = Self.loadAccountAddons(key: key)
-            async let builtin = try? Service.manifest(Service.cinemeta)
-            async let remoteLibrary = Self.loadAccountLibrary(key: key)
-            let (freshAddons, defaultAddon) = await (remote, builtin)
+            async let account = loadLinkedAccount(for: id, linked: linked)
+            let defaultAddon = try? await Service.manifest(Service.cinemeta)
             guard selected == id, !Task.isCancelled else { return }
-            if let freshAddons { writeJSON(["items": freshAddons.map(\.descriptor)], "synced-addons", profile: id) }
-            var installed = unique((freshAddons ?? cached) + manual, by: \.key)
-            if let defaultAddon, !installed.contains(where: { $0.id == defaultAddon.id }) { installed.append(defaultAddon) }
-            addons = installed
-            if !tabs.contains(tab) { tab = .home }
 
-            let preferred = catalogs.filter { $0.browsable && $0.catalogID != "year" }
-            async let featured = Service.rows(preferred.filter { !$0.isLive })
-            async let live = Service.rows(preferred.filter(\.isLive))
-            if let accountLibrary = await remoteLibrary, selected == id, !Task.isCancelled {
-                let items = accountLibrary.compactMap { item in item.text("_id").map { ($0, item) } }
+            func combined(_ accountAddons: [Addon]) -> [Addon] {
+                var installed = unique(accountAddons + manual, by: \.key)
+                if let defaultAddon, !installed.contains(where: { $0.id == defaultAddon.id }) { installed.append(defaultAddon) }
+                return installed
+            }
+
+            // Keychain authorization can stay open while the user browses cached catalogs.
+            let offline = combined(cached)
+            await loadCatalogs(offline, for: id)
+            guard let snapshot = await account, selected == id, profile.linked, !Task.isCancelled else { return }
+
+            if let entries = snapshot.library {
+                let items = entries.compactMap { item in item.text("_id").map { ($0, item) } }
                 var cloud = Dictionary(items, uniquingKeysWith: { _, latest in latest })
                 for (key, item) in pending {
                     if isNewer(item, than: cloud[key]) { cloud[key] = item }
@@ -202,12 +207,45 @@ final class AlderStore: ObservableObject {
                 library = cloud
                 persistLibrary()
             }
-            if selected == id, !Task.isCancelled { scheduleSync() }
-            let (featuredRows, liveRows) = await (featured, live)
-            guard selected == id, !Task.isCancelled else { return }
-            rows = featuredRows + liveRows
-            loading = false
+            scheduleSync(using: snapshot.key)
+            if let fresh = snapshot.addons {
+                writeJSON(["items": fresh.map(\.descriptor)], "synced-addons", profile: id)
+                let online = combined(fresh)
+                let same = online.count == offline.count && zip(online, offline).allSatisfy { pair in
+                    NSDictionary(dictionary: pair.0.descriptor).isEqual(to: pair.1.descriptor)
+                }
+                if !same { await loadCatalogs(online, for: id) }
+            }
         }
+    }
+
+    private func loadCatalogs(_ installed: [Addon], for id: UUID) async {
+        guard selected == id, !Task.isCancelled else { return }
+        addons = installed
+        if !tabs.contains(tab) { tab = .home }
+        let preferred = catalogs.filter { $0.browsable && $0.catalogID != "year" }
+        async let featured = Service.rows(preferred.filter { !$0.isLive })
+        async let live = Service.rows(preferred.filter(\.isLive))
+        let (featuredRows, liveRows) = await (featured, live)
+        guard selected == id, !Task.isCancelled else { return }
+        rows = featuredRows + liveRows
+        loading = false
+    }
+
+    private func accountKey(for id: UUID) async -> String? {
+        if let read = accountKeyReads[id] { return await read.value }
+        let read = Task { await Keychain.readInBackground("auth-\(id)") }
+        accountKeyReads[id] = read
+        let key = await read.value
+        accountKeyReads[id] = nil
+        return key
+    }
+
+    private func loadLinkedAccount(for id: UUID, linked: Bool) async -> (key: String, addons: [Addon]?, library: [JSON]?)? {
+        guard linked, let key = await accountKey(for: id), !Task.isCancelled else { return nil }
+        async let addons = Self.loadAccountAddons(key: key)
+        async let library = Self.loadAccountLibrary(key: key)
+        return await (key, addons, library)
     }
 
     nonisolated private static func loadAccountAddons(key: String?) async -> [Addon]? {
@@ -258,7 +296,9 @@ final class AlderStore: ObservableObject {
 
     func resolvedDetails(_ media: Media) async -> Media {
         let resolved = await Service.details(media, addons: addons)
-        if let tmdb { return await tmdb.localized(resolved) }
+        if let language = preferences.metadataLanguage, !language.isEmpty, !language.hasPrefix("en"), let tmdb = await tmdb {
+            return await tmdb.localized(resolved)
+        }
         return resolved
     }
 
@@ -564,12 +604,14 @@ final class AlderStore: ObservableObject {
         return (parseDate(item.text("_mtime")) ?? .distantPast) >= otherDate
     }
 
-    private func scheduleSync() {
+    private func scheduleSync(using knownKey: String? = nil) {
         let id = selected
         guard syncTasks[id] == nil, !pending.isEmpty, profile.linked else { return }
         syncTasks[id] = Task {
             defer { syncTasks[id] = nil }
-            guard let key = Keychain.read("auth-\(id)") else { return }
+            let key: String?
+            if let knownKey { key = knownKey } else { key = await accountKey(for: id) }
+            guard let key else { return }
             while selected == id, !pending.isEmpty, !Task.isCancelled {
                 let batch = pending
                 do {
