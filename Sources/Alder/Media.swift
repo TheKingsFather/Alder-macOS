@@ -263,10 +263,8 @@ struct Catalog: Identifiable {
     let defaults: [String: String]
     let required: Set<String>
     let supported: Set<String>
+    let isAnime: Bool
     var id: String { addon.key + "/" + type + "/" + catalogID }
-    var isAnime: Bool {
-        type == "anime" || "\(name) \(catalogID)".range(of: #"(^|[^a-z])(anime|kitsu|anilist)([^a-z]|$)"#, options: [.regularExpression, .caseInsensitive]) != nil
-    }
     var isLive: Bool { isLiveMediaType(type) }
     var browsable: Bool { required.subtracting(isLive ? ["date"] : []).isSubset(of: defaults.keys) && !required.contains("search") && !required.contains("similar") }
     var searchable: Bool { supported.contains("search") && required.subtracting(defaults.keys).isSubset(of: ["search"]) }
@@ -276,7 +274,9 @@ struct Catalog: Identifiable {
         self.addon = addon
         self.type = type
         catalogID = id
-        name = json.text("name") ?? id
+        let name = json.text("name") ?? id
+        self.name = name
+        isAnime = type == "anime" || "\(name) \(id)".range(of: #"(^|[^a-z])(anime|kitsu|anilist)([^a-z]|$)"#, options: [.regularExpression, .caseInsensitive]) != nil
         let extras = json.objects("extra").filter { $0.text("name") != nil }
         required = Set(json.strings("extraRequired") + extras.filter { $0.flag("isRequired") }.compactMap { $0.text("name") })
         supported = Set(json.strings("extraSupported") + extras.compactMap { $0.text("name") }).union(required)
@@ -306,10 +306,20 @@ enum WatchHistory {
 
     static func resume(_ item: JSON?, video: String) -> Double {
         let state = state(item)
-        let length = state.int("duration")
+        guard (state.text("video_id") ?? item?.text("_id")) == video else { return 0 }
+        return resume(in: state, offset: state.int("timeOffset"))
+    }
+
+    static func continueDate(_ item: JSON) -> String? {
+        let state = state(item)
         let offset = state.int("timeOffset")
-        guard (state.text("video_id") ?? item?.text("_id")) == video, offset > 1,
-              length == 0 || Double(offset) < Double(length) * 0.9 else { return 0 }
+        guard offset == 1 || ((state.text("video_id") ?? item.text("_id")) != nil && resume(in: state, offset: offset) > 0) else { return nil }
+        return state.text("lastWatched") ?? ""
+    }
+
+    private static func resume(in state: JSON, offset: Int) -> Double {
+        let length = state.int("duration")
+        guard offset > 1, length == 0 || Double(offset) < Double(length) * 0.9 else { return 0 }
         return Double(offset) / 1000
     }
 

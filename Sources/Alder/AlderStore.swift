@@ -79,9 +79,13 @@ final class AlderStore: ObservableObject {
     @Published var sheet: Sheet?
     @Published var detail: Media?
     @Published var playback: PlaybackRequest?
-    @Published private(set) var addons: [Addon] = []
+    @Published private(set) var addons: [Addon] = [] {
+        didSet { catalogs = addons.flatMap(\.catalogList) }
+    }
     @Published private(set) var rows: [CatalogRow] = []
-    @Published private(set) var library: [String: JSON] = [:]
+    @Published private(set) var library: [String: JSON] = [:] {
+        didSet { indexLibrary() }
+    }
     @Published private(set) var detailsLoading = false
     @Published private(set) var loading = true
     @Published private(set) var finding = false
@@ -91,6 +95,10 @@ final class AlderStore: ObservableObject {
     @Published private(set) var signingIn = false
     @Published private(set) var metadataRevision = UUID()
     @Published var message: String?
+
+    private(set) var catalogs: [Catalog] = []
+    private(set) var saved: [Media] = []
+    private(set) var continueWatching: [Media] = []
 
     private let folder: URL
     private let defaults: UserDefaults
@@ -130,7 +138,6 @@ final class AlderStore: ObservableObject {
         guard let token = Keychain.read("tmdb-\(selected)") else { return nil }
         return TMDB(token: token, language: preferences.metadataLanguage ?? "", region: Locale.current.region?.identifier ?? "US")
     }
-    var catalogs: [Catalog] { addons.flatMap(\.catalogList) }
     var tabs: [Tab] {
         let order = unique(preferences.tabOrder + Tab.allCases, by: \.id)
         return order.filter { option in
@@ -139,17 +146,19 @@ final class AlderStore: ObservableObject {
             return true
         }
     }
-    var saved: [Media] {
-        library.values.filter { !$0.flag("removed") }
-            .sorted { ($0.text("_mtime") ?? "") > ($1.text("_mtime") ?? "") }.compactMap { Media($0) }
-    }
-    var continueWatching: [Media] {
-        library.values.filter {
-            let state = WatchHistory.state($0)
-            guard !$0.flag("removed") || $0.flag("temp"), $0.text("type") != "other" else { return false }
-            return state.int("timeOffset") == 1 || WatchHistory.resume($0, video: state.text("video_id") ?? $0.text("_id") ?? "") > 0
-        }.sorted { (WatchHistory.state($0).text("lastWatched") ?? "") > (WatchHistory.state($1).text("lastWatched") ?? "") }
-            .compactMap { Media($0) }
+    private func indexLibrary() {
+        var watchList: [(media: Media, date: String)] = []
+        var inProgress: [(media: Media, date: String)] = []
+        for item in library.values {
+            let isSaved = !item.flag("removed")
+            let canResume = (isSaved || item.flag("temp")) && item.text("type") != "other"
+            let watchDate = canResume ? WatchHistory.continueDate(item) : nil
+            guard isSaved || watchDate != nil, let media = Media(item) else { continue }
+            if isSaved { watchList.append((media, item.text("_mtime") ?? "")) }
+            if let watchDate { inProgress.append((media, watchDate)) }
+        }
+        saved = watchList.sorted { $0.date > $1.date }.map(\.media)
+        continueWatching = inProgress.sorted { $0.date > $1.date }.map(\.media)
     }
 
     func start() {
@@ -176,9 +185,9 @@ final class AlderStore: ObservableObject {
             let (freshAddons, defaultAddon) = await (remote, builtin)
             guard selected == id, !Task.isCancelled else { return }
             if let freshAddons { writeJSON(["items": freshAddons.map(\.descriptor)], "synced-addons", profile: id) }
-            let installed = unique((freshAddons ?? cached) + manual, by: \.key)
+            var installed = unique((freshAddons ?? cached) + manual, by: \.key)
+            if let defaultAddon, !installed.contains(where: { $0.id == defaultAddon.id }) { installed.append(defaultAddon) }
             addons = installed
-            if let defaultAddon, !installed.contains(where: { $0.id == defaultAddon.id }) { addons.append(defaultAddon) }
             if !tabs.contains(tab) { tab = .home }
 
             let preferred = catalogs.filter { $0.browsable && $0.catalogID != "year" }
@@ -572,10 +581,15 @@ final class AlderStore: ObservableObject {
                     if !changes.isEmpty { try await Service.saveLibrary(changes, key: key) }
                     guard !Task.isCancelled else { return }
                     if selected == id {
+                        var mergedLibrary: [String: JSON]?
                         for (id, row) in batch where pending[id]?.text("_mtime") == row.text("_mtime") {
                             pending.removeValue(forKey: id)
-                            if let newer = remote[id], !isNewer(row, than: newer) { library[id] = newer }
+                            if let newer = remote[id], !isNewer(row, than: newer) {
+                                if mergedLibrary == nil { mergedLibrary = library }
+                                mergedLibrary?[id] = newer
+                            }
                         }
+                        if let mergedLibrary { library = mergedLibrary }
                         persistLibrary()
                     } else {
                         var disk = readJSON("pending", profile: id)

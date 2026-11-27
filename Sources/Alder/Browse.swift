@@ -228,7 +228,7 @@ struct BrowseScreen: View {
     private func shelves(size: CGSize) -> some View {
         ScrollViewReader { vertical in
             ScrollView {
-                VStack(alignment: .leading, spacing: 19 * scale) {
+                LazyVStack(alignment: .leading, spacing: 19 * scale) {
                     if let media = currentHero {
                         VStack(alignment: .leading, spacing: 8 * scale) {
                             Button { store.show(media) } label: {
@@ -247,11 +247,11 @@ struct BrowseScreen: View {
                     }
 
                     if store.tab == .home, !store.continueWatching.isEmpty {
-                    shelf("Continue", items: store.continueWatching, section: .continuing, viewport: size.width, watching: true)
+                        shelf("Continue", items: store.continueWatching, section: .continuing, viewport: size.width, watching: true)
                             .id(PosterSection.continuing)
                     }
                     ForEach(browseRows.prefix(18)) { row in
-                    shelf(row.catalog.name, items: Array(row.media.prefix(30)), section: .catalog(row.id), viewport: size.width, row: row)
+                        shelf(row.catalog.name, items: Array(row.media.prefix(30)), section: .catalog(row.id), viewport: size.width, row: row)
                             .id(PosterSection.catalog(row.id))
                     }
 
