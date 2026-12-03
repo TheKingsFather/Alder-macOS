@@ -101,6 +101,9 @@ struct AlderRoot: View {
                         HStack(spacing: 12) {
                             ProgressView().controlSize(.small).tint(Theme.gold)
                             Text("Finding the best source…")
+                            if !store.sourceList.isEmpty {
+                                Button("Show Sources") { store.sheet = .sources }.buttonStyle(.plain).foregroundColor(Theme.gold)
+                            }
                             Button("Cancel") { store.cancelSources() }.buttonStyle(.plain).foregroundColor(Theme.gold)
                         }
                         .padding(.horizontal, 18).padding(.vertical, 12)

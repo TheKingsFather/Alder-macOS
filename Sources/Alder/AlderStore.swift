@@ -83,6 +83,8 @@ final class AlderStore: ObservableObject {
         didSet { catalogs = addons.flatMap(\.catalogList) }
     }
     @Published private(set) var rows: [CatalogRow] = []
+    @Published private(set) var liveRows: [CatalogRow] = []
+    @Published private(set) var loadingLive = true
     @Published private(set) var library: [String: JSON] = [:] {
         didSet { indexLibrary() }
     }
@@ -226,12 +228,23 @@ final class AlderStore: ObservableObject {
         addons = installed
         if !tabs.contains(tab) { tab = .home }
         let preferred = catalogs.filter { $0.browsable && $0.catalogID != "year" }
-        async let featured = Service.rows(preferred.filter { !$0.isLive })
-        async let live = Service.rows(preferred.filter(\.isLive))
-        let (featuredRows, liveRows) = await (featured, live)
+        loadingLive = true
+        let liveCatalogs = preferred.filter(\.isLive)
+        async let live = Service.rows(liveCatalogs, limit: liveCatalogs.count) { partial in
+            await MainActor.run {
+                guard self.selected == id, !Task.isCancelled else { return }
+                self.liveRows = partial
+            }
+        }
+        let featured = await Service.rows(preferred.filter { !$0.isLive })
         guard selected == id, !Task.isCancelled else { return }
-        rows = featuredRows + liveRows
+        rows = featured
         loading = false
+        let completed = await live
+        guard selected == id, !Task.isCancelled else { return }
+        liveRows = completed
+        loadingLive = false
+        rows += completed
     }
 
     private func accountKey(for id: UUID) async -> String? {
@@ -348,6 +361,8 @@ final class AlderStore: ObservableObject {
         selected = profile.id
         tab = profile.preferences.defaultTab
         rows = []
+        liveRows = []
+        loadingLive = true
         addons = []
         detail = nil
         sheet = nil
@@ -446,8 +461,9 @@ final class AlderStore: ObservableObject {
     func preferredEpisode(for media: Media) -> Episode? {
         guard !media.isLive else { return nil }
         let state = WatchHistory.state(library[media.id])
-        let episodes = media.episodeOrder.filter(\.available)
-        return episodes.first { $0.id == state.text("video_id") } ?? episodes.first
+        let episodes = media.episodeOrder
+        if let saved = state.text("video_id"), let match = episodes.first(where: { $0.id == saved && $0.available }) { return match }
+        return episodes.first(where: \.available)
     }
 
     func nextEpisode(after episode: Episode?, in media: Media) -> Episode? {
@@ -470,17 +486,21 @@ final class AlderStore: ObservableObject {
         if asks { sheet = .sources }
         let providers = addons
         sourceTask = Task {
-            let (sources, errors) = await Service.streams(media, video: episode?.id ?? media.id, addons: providers)
+            var hasTorrents = false
+            await Service.streams(media, video: episode?.id ?? media.id, addons: providers) { sources, errors in
+                guard !Task.isCancelled else { return }
+                self.sourceList = self.ranked(sources)
+                self.sourceNotes = errors
+                hasTorrents = sources.contains(where: \.isTorrent)
+            }
             guard !Task.isCancelled else { return }
-            sourceList = ranked(sources)
-            sourceNotes = errors
             if providers.allSatisfy({ !$0.serves("stream", media.type, episode?.id ?? media.id) }) {
                 sourceNotes.append("Connect a Stremio account with stream add-ons, or add a manifest in Settings → Add-ons.")
-            } else if !preferences.peerToPeer && sources.contains(where: \.isTorrent) {
+            } else if !preferences.peerToPeer && hasTorrents {
                 sourceNotes.append("P2P sources are available. Enable them in Settings → Streams to use them.")
             }
             finding = false
-            if !asks, let best = sourceList.first(where: { !$0.isExternal && !$0.isTorrent }) ?? sourceList.first(where: { !$0.isExternal }) {
+            if !asks, sheet != .sources, let best = sourceList.first(where: { !$0.isExternal && !$0.isTorrent }) ?? sourceList.first(where: { !$0.isExternal }) {
                 useSource(best)
             } else { sheet = .sources }
         }
@@ -492,6 +512,7 @@ final class AlderStore: ObservableObject {
             NSWorkspace.shared.open(url)
             return
         }
+        cancelSources()
         let candidates = [source] + sourceList.filter { $0.id != source.id && !$0.isExternal }
         playback = PlaybackRequest(media: media, episode: sourceEpisode, sources: candidates,
                                    offset: sourceOffset ?? WatchHistory.resume(library[media.id], video: sourceEpisode?.id ?? media.id))

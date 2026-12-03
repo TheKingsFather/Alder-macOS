@@ -37,11 +37,10 @@ func timestamp() -> String {
 
 func parseDate(_ value: String?) -> Date? {
     guard let value else { return nil }
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let date = formatter.date(from: value) { return date }
-    formatter.formatOptions = [.withInternetDateTime]
-    return formatter.date(from: value) ?? formatter.date(from: value + "T00:00:00Z")
+    let format = Date.ISO8601FormatStyle()
+    if let date = try? format.parse(value) { return date }
+    if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value) { return date }
+    return try? format.parse(value + "T00:00:00Z")
 }
 
 func clockText(_ seconds: Double) -> String {
@@ -53,7 +52,7 @@ func clockText(_ seconds: Double) -> String {
 }
 
 func isLiveMediaType(_ type: String) -> Bool {
-    ["tv", "live", "channel", "iptv", "livetv", "live_tv"].contains(type.lowercased())
+    ["tv", "live", "channel", "iptv", "livetv", "live_tv", "sport", "sports"].contains(type.lowercased())
 }
 
 struct Media: Identifiable {
@@ -111,7 +110,8 @@ struct Episode: Identifiable {
     let id, title: String
     let season, number: Int
     let image: URL?
-    let overview, release: String?
+    let overview: String?
+    let releaseDate: Date?
 
     init?(_ json: JSON) {
         guard let id = json.text("id") else { return nil }
@@ -121,10 +121,10 @@ struct Episode: Identifiable {
         number = json.int("episode")
         image = json.web("thumbnail")
         overview = json.text("overview") ?? json.text("description")
-        release = json.text("released") ?? json.text("available")
+        releaseDate = parseDate(json.text("released") ?? json.text("available"))
     }
     var label: String { number > 0 ? "S\(season) E\(number)" : title }
-    var available: Bool { parseDate(release).map { $0 <= Date() } ?? true }
+    var available: Bool { releaseDate.map { $0 <= Date() } ?? true }
 }
 
 struct Subtitle: Identifiable {

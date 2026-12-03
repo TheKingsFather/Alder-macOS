@@ -16,7 +16,27 @@ struct APIError: LocalizedError {
 struct CatalogRow: Identifiable {
     let catalog: Catalog
     let media: [Media]
+    let entryCount: Int
     var id: String { catalog.id }
+}
+
+struct LiveCatalogListing {
+    let catalog: Catalog
+    private(set) var media: [Media]
+    private(set) var nextOffset: Int?
+
+    init(_ first: CatalogRow) {
+        catalog = first.catalog
+        media = unique(first.media, by: \.key)
+        nextOffset = catalog.supported.contains("skip") && first.entryCount > 0 ? first.entryCount : nil
+    }
+
+    mutating func append(_ page: CatalogRow) {
+        guard let offset = nextOffset, page.id == catalog.id else { return }
+        let combined = unique(media + page.media, by: \.key)
+        nextOffset = combined.count > media.count ? offset + page.entryCount : nil
+        media = combined
+    }
 }
 
 struct DeviceLink {
@@ -61,7 +81,7 @@ enum Service {
         config.urlCache = cache
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
-        config.httpAdditionalHeaders = ["User-Agent": "Alder/1.4 (macOS)"]
+        config.httpAdditionalHeaders = ["User-Agent": "Alder/1.4.1 (macOS)"]
         return URLSession(configuration: config, delegate: RedirectPolicy(followsRedirects: followsRedirects), delegateQueue: nil)
     }
 
@@ -144,28 +164,49 @@ enum Service {
     }
 
     static func catalog(_ catalog: Catalog, extras: [String: String] = [:], timeout: Double = 12) async throws -> [Media] {
+        try await catalogPage(catalog, extras: extras, timeout: timeout).media
+    }
+
+    static func catalogPage(_ catalog: Catalog, extras: [String: String] = [:], timeout: Double = 12) async throws -> CatalogRow {
         var parameters = catalog.defaults.merging(extras) { _, selected in selected }
         if catalog.isLive, catalog.required.contains("date"), parameters["date"] == nil {
             parameters["date"] = String(timestamp().prefix(10))
         }
-        guard let url = catalog.addon.endpoint("catalog", catalog.type, catalog.catalogID, extras: parameters) else { return [] }
+        guard let url = catalog.addon.endpoint("catalog", catalog.type, catalog.catalogID, extras: parameters) else { throw ServiceError("Invalid catalog address.") }
         let response = try await json(url, timeout: timeout)
         let previews = response.objects("metas")
         let entries = previews.isEmpty ? response.objects("metasDetailed") : previews
-        return entries.compactMap { Media($0, defaultType: catalog.type) }
+        return CatalogRow(catalog: catalog, media: entries.compactMap { Media($0, defaultType: catalog.type) }, entryCount: entries.count)
     }
 
-    static func rows(_ catalogs: [Catalog], extras: [String: String] = [:], limit: Int = 22) async -> [CatalogRow] {
+    static func rows(_ catalogs: [Catalog], extras: [String: String] = [:], limit: Int = 22,
+                     onRows: (([CatalogRow]) async -> Void)? = nil) async -> [CatalogRow] {
         await withTaskGroup(of: (Int, CatalogRow?).self) { group in
-            for (index, catalog) in catalogs.prefix(limit).enumerated() {
+            let count = min(catalogs.count, limit)
+            var next = 0
+            var result = [CatalogRow?](repeating: nil, count: count)
+            func enqueue(_ index: Int) {
                 group.addTask {
-                    let media = try? await Self.catalog(catalog, extras: extras)
-                    return (index, media.flatMap { $0.isEmpty ? nil : CatalogRow(catalog: catalog, media: $0) })
+                    let row = try? await catalogPage(catalogs[index], extras: extras)
+                    return (index, row)
                 }
             }
-            var result: [(Int, CatalogRow?)] = []
-            for await row in group { result.append(row) }
-            return result.sorted { $0.0 < $1.0 }.compactMap(\.1)
+            while next < min(count, 6) {
+                enqueue(next)
+                next += 1
+            }
+            for await (index, row) in group {
+                guard !Task.isCancelled else { break }
+                if let row, !row.media.isEmpty {
+                    result[index] = row
+                    await onRows?(result.compactMap { $0 })
+                }
+                if next < count {
+                    enqueue(next)
+                    next += 1
+                }
+            }
+            return result.compactMap { $0 }
         }
     }
 
@@ -192,9 +233,10 @@ enum Service {
         }
     }
 
-    static func streams(_ item: Media, video: String, addons: [Addon]) async -> ([Source], [String]) {
+    static func streams(_ item: Media, video: String, addons: [Addon],
+                        onSources: @escaping ([Source], [String]) async -> Void) async {
         let candidates = addons.filter { $0.serves("stream", item.type, video) }
-        return await withTaskGroup(of: (Int, [Source], String?).self) { group in
+        await withTaskGroup(of: (Int, [Source], String?).self) { group in
             for (index, addon) in candidates.prefix(24).enumerated() {
                 group.addTask {
                     guard let url = addon.endpoint("stream", item.type, video) else { return (index, [], nil) }
@@ -208,13 +250,16 @@ enum Service {
                 }
             }
             var answers: [(Int, [Source], String?)] = []
-            for await response in group { answers.append(response) }
-            answers.sort { $0.0 < $1.0 }
-            let sources = unique(answers.flatMap(\.1), by: {
-                ($0.url?.absoluteString ?? $0.external?.absoluteString ?? ($0.hash ?? "") + "/\($0.fileIndex ?? -1)")
-                    + $0.headers.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
-            })
-            return (sources, answers.compactMap(\.2))
+            for await response in group {
+                guard !Task.isCancelled else { break }
+                answers.append(response)
+                answers.sort { $0.0 < $1.0 }
+                let sources = unique(answers.flatMap(\.1), by: {
+                    ($0.url?.absoluteString ?? $0.external?.absoluteString ?? ($0.hash ?? "") + "/\($0.fileIndex ?? -1)")
+                        + $0.headers.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
+                })
+                await onSources(sources, answers.compactMap(\.2))
+            }
         }
     }
 

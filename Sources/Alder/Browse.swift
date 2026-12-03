@@ -30,6 +30,8 @@ struct BrowseScreen: View {
     @State private var service = "All services"
     @State private var sort = "Popular"
     @State private var grid: [Media] = []
+    @State private var liveListing: LiveCatalogListing?
+    @State private var livePageTask: Task<Void, Never>?
     @State private var page = 0
     @State private var hasMore = false
     @State private var gridLoading = false
@@ -42,7 +44,7 @@ struct BrowseScreen: View {
 
     private var margin: CGFloat { 48 * scale }
     private var browseRows: [CatalogRow] {
-        store.rows.filter { row in
+        (store.tab == .live ? store.liveRows : store.rows).filter { row in
             let catalog = row.catalog
             if store.preferences.hiddenRows.contains(row.id) { return false }
             switch store.tab {
@@ -55,9 +57,14 @@ struct BrowseScreen: View {
             }
         }
     }
+    private var visibleRows: ArraySlice<CatalogRow> {
+        let rows = browseRows
+        return store.tab == .live ? rows[...] : rows.prefix(18)
+    }
     private var defaultHero: Media? {
         switch store.tab {
         case .home: return store.continueWatching.first ?? browseRows.first?.media.first
+        case .live where liveListing != nil: return liveListing?.media.first
         case .library: return filteredLibrary.first
         case .discover: return grid.first
         case .search: return results.first
@@ -66,7 +73,7 @@ struct BrowseScreen: View {
     }
     private var currentHero: Media? { expandedHero ?? hero ?? defaultHero }
     private var noRows: Bool { browseRows.isEmpty && (store.tab != .home || store.continueWatching.isEmpty) }
-    private var isGrid: Bool { [.discover, .library, .search].contains(store.tab) }
+    private var isGrid: Bool { [.discover, .library, .search].contains(store.tab) || (store.tab == .live && liveListing != nil) }
     private var highlightedPoster: PosterLocation? {
         guard store.detail == nil, store.playback == nil, store.sheet == nil else { return nil }
         return preferPointer ? hoveredPoster ?? keyboardPoster : keyboardPoster ?? hoveredPoster
@@ -90,6 +97,7 @@ struct BrowseScreen: View {
                         .padding(.top, max(30, 23 * scale))
                         .padding(.bottom, 15 * scale)
                     switch store.tab {
+                    case .live where liveListing != nil: liveGrid(width: area.size.width)
                     case .discover: discover(width: area.size.width)
                     case .library: library(width: area.size.width)
                     case .search: search(width: area.size.width)
@@ -99,6 +107,7 @@ struct BrowseScreen: View {
             }
         }
         .onChange(of: store.tab) { next in
+            closeLiveCatalog()
             resetPosterSelection()
             hero = nil
             expandedHero = nil
@@ -109,6 +118,7 @@ struct BrowseScreen: View {
             }
         }
         .onChange(of: store.selected) { _ in
+            closeLiveCatalog()
             resetPosterSelection()
             hero = nil
             expandedHero = nil
@@ -116,6 +126,7 @@ struct BrowseScreen: View {
             results = []
             grid = []
         }
+        .onDisappear { closeLiveCatalog() }
         .onChange(of: store.detail?.key) { if $0 != nil { resetPosterSelection() } }
         .onChange(of: store.playback?.id) { if $0 != nil { resetPosterSelection() } }
         .onChange(of: nativePosterFocus) { if let location = $0 { selectWithKeyboard(location) } }
@@ -167,6 +178,7 @@ struct BrowseScreen: View {
         switch section {
         case .continuing: return store.continueWatching
         case .catalog(let id): return browseRows.first { $0.id == id }.map { Array($0.media.prefix(30)) } ?? []
+        case .grid(.live): return liveListing?.media ?? []
         case .grid(.discover): return grid
         case .grid(.library): return filteredLibrary
         case .grid(.search): return results
@@ -250,13 +262,13 @@ struct BrowseScreen: View {
                         shelf("Continue", items: store.continueWatching, section: .continuing, viewport: size.width, watching: true)
                             .id(PosterSection.continuing)
                     }
-                    ForEach(browseRows.prefix(18)) { row in
+                    ForEach(visibleRows) { row in
                         shelf(row.catalog.name, items: Array(row.media.prefix(30)), section: .catalog(row.id), viewport: size.width, row: row)
                             .id(PosterSection.catalog(row.id))
                     }
 
                     if noRows {
-                        if store.loading {
+                        if store.tab == .live ? store.loadingLive : store.loading {
                             ProgressView().tint(Theme.gold).frame(maxWidth: .infinity).padding(.top, 70)
                         } else if store.tab == .live {
                             EmptyState(icon: "dot.radiowaves.left.and.right", title: "No live channels",
@@ -288,7 +300,14 @@ struct BrowseScreen: View {
         default: widths = (93, 168)
         }
         return VStack(alignment: .leading, spacing: 7 * scale) {
-            Caps(name).padding(.horizontal, margin)
+            HStack {
+                Caps(name)
+                if let row, row.catalog.isLive {
+                    Text(row.catalog.addon.name).font(Theme.body(11)).foregroundColor(Theme.quiet)
+                    Spacer()
+                    Button("See All") { openLiveCatalog(row) }.buttonStyle(GlassButtonStyle())
+                }
+            }.padding(.horizontal, margin)
             ScrollViewReader { horizontal in
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 12 * scale) {
@@ -329,8 +348,47 @@ struct BrowseScreen: View {
         }
     }
 
+    private func openLiveCatalog(_ row: CatalogRow) {
+        closeLiveCatalog()
+        liveListing = LiveCatalogListing(row)
+    }
+
+    private func closeLiveCatalog() {
+        livePageTask?.cancel()
+        livePageTask = nil
+        liveListing = nil
+        resetPosterSelection()
+        hero = nil
+        expandedHero = nil
+    }
+
+    private func liveGrid(width: CGFloat) -> some View {
+        let more: (() -> Void)? = liveListing?.nextOffset == nil ? nil : { loadLivePage() }
+        return VStack(alignment: .leading) {
+            HStack {
+                Button("Back to Live") { closeLiveCatalog() }.buttonStyle(GlassButtonStyle())
+                Text(liveListing?.catalog.name ?? "").font(Theme.serif(23 * scale))
+            }.padding(.horizontal, margin)
+            posterGrid(liveListing?.media ?? [], width: width, more: more, busy: livePageTask != nil)
+        }
+    }
+
+    private func loadLivePage() {
+        guard let catalog = liveListing?.catalog, let offset = liveListing?.nextOffset, livePageTask == nil else { return }
+        livePageTask = Task {
+            defer { if !Task.isCancelled { livePageTask = nil } }
+            do {
+                let page = try await Service.catalogPage(catalog, extras: ["skip": String(offset)])
+                guard !Task.isCancelled else { return }
+                liveListing?.append(page)
+            } catch {
+                if !Task.isCancelled { store.message = "Couldn’t load more channels. " + error.localizedDescription }
+            }
+        }
+    }
+
     private func handleShelfKeyboard(_ key: PosterKey, using vertical: ScrollViewProxy) -> Bool {
-        var sections: [PosterSection] = browseRows.prefix(18).map { .catalog($0.id) }
+        var sections: [PosterSection] = visibleRows.map { .catalog($0.id) }
         if store.tab == .home && !store.continueWatching.isEmpty { sections.insert(.continuing, at: 0) }
         guard let first = sections.first, let item = posterItems(in: first).first else { return false }
         return handlePosterKeyboard(key, first: PosterLocation(section: first, key: item.key)) { current, direction in
@@ -745,14 +803,11 @@ struct DetailScreen: View {
     @State private var confirmsRemoval = false
     @State private var similar: [Media] = []
 
-    private var episode: Episode? { store.preferredEpisode(for: media) }
     private var hasEpisodes: Bool { !media.isLive && !media.episodes.isEmpty }
-    private var resumePoint: Double { WatchHistory.resume(store.library[media.id], video: episode?.id ?? media.id) }
-    private var seasons: [Int] { unique(media.episodeOrder.map(\.season), by: { $0 }) }
-    private var watched: Set<String> { WatchHistory.watched(store.library[media.id], videos: media.episodeOrder) }
 
     var body: some View {
-        GeometryReader { area in
+        let episode = store.preferredEpisode(for: media)
+        return GeometryReader { area in
             ZStack(alignment: .topLeading) {
                 ArtBackdrop(url: media.background)
                 ScrollView {
@@ -764,8 +819,8 @@ struct DetailScreen: View {
                             ClockLabel()
                         }
                         Spacer(minLength: max(22, area.size.height * 0.12))
-                        title
-                        if hasEpisodes { episodesSection }
+                        title(episode: episode)
+                        if hasEpisodes { episodesSection(episode: episode) }
                         if !similar.isEmpty { similarSection }
                     }
                     .padding(.horizontal, 48 * scale)
@@ -787,8 +842,9 @@ struct DetailScreen: View {
         }
     }
 
-    private var title: some View {
-        VStack(alignment: .leading, spacing: 11 * scale) {
+    private func title(episode: Episode?) -> some View {
+        let resumePoint = WatchHistory.resume(store.library[media.id], video: episode?.id ?? media.id)
+        return VStack(alignment: .leading, spacing: 11 * scale) {
             TitleArtwork(media: media, height: 98 * scale)
             MediaInfo(media: media)
             if let description = media.description {
@@ -835,13 +891,16 @@ struct DetailScreen: View {
         }
     }
 
-    private var episodesSection: some View {
-        VStack(alignment: .leading, spacing: 13 * scale) {
+    private func episodesSection(episode: Episode?) -> some View {
+        let ordered = media.episodeOrder
+        let seasons = unique(ordered.map(\.season), by: { $0 })
+        let active = season ?? episode?.season ?? seasons.first
+        let watched = WatchHistory.watched(store.library[media.id], videos: ordered)
+        return VStack(alignment: .leading, spacing: 13 * scale) {
             Caps("Episodes")
             ScrollView(.horizontal) {
                 HStack {
                     ForEach(seasons, id: \.self) { item in
-                        let active = season ?? episode?.season ?? seasons.first
                         Button(item == 0 ? "Specials" : "Season \(item)") { season = item }
                             .buttonStyle(GlassButtonStyle(selected: active == item))
                             .contextMenu {
@@ -851,7 +910,6 @@ struct DetailScreen: View {
                     }
                 }
             }.scrollIndicators(.hidden)
-            let active = season ?? episode?.season ?? seasons.first
             let items = media.episodes.filter { $0.season == active }
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: 13 * scale) {
@@ -873,7 +931,7 @@ struct DetailScreen: View {
                                 }
                                 .frame(width: 162 * scale, height: 91 * scale).clipShape(RoundedRectangle(cornerRadius: 6))
                                 Text(item.title).font(Theme.body(12 * scale, weight: .medium)).lineLimit(2)
-                                if !item.available, let date = parseDate(item.release) {
+                                if !item.available, let date = item.releaseDate {
                                     Text(date.formatted(date: .abbreviated, time: .omitted)).font(Theme.body(11)).foregroundColor(Theme.gold)
                                 }
                             }.frame(width: 162 * scale, alignment: .leading).opacity(item.available ? 1 : 0.5)

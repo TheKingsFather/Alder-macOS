@@ -1,12 +1,12 @@
-# Alder 1.4 for macOS
+# Alder 1.4.1 for macOS
 
 An unofficial native macOS port of Alder 1.4. It uses SwiftUI, AppKit, and the upstream House Lights artwork, fonts, and colors. The universal build supports Intel and Apple silicon on macOS 13 or later.
 
 ## Open Alder
 
-Open [Alder.app](dist/Alder.app). The app starts with a local Guest profile and browses Cinemeta movies and shows. To get your usual sources and library, open the profile menu in the upper-left, select **Connect Stremio**, and approve the link in your browser or on your phone. You can also install a Stremio-compatible manifest under **Settings → Add-ons**.
+Download the universal app from [GitHub Releases](https://github.com/TheKingsFather/Alder-macOS/releases), or build it locally with the instructions below. The app starts with a local Guest profile and browses Cinemeta movies and shows. To get your usual sources and library, open the profile menu in the upper-left, select **Connect Stremio**, and approve the link in your browser or on your phone. You can also install a Stremio-compatible manifest under **Settings → Add-ons**.
 
-Select **Live** beside Movies to browse and play channels from compatible Stremio add-ons. Open **Add-ons** from the Live screen to install a channel manifest.
+Select **Live** beside Movies to browse and play channels from compatible Stremio add-ons. Sports catalogs appear here too. Choose **See All** to browse an entire catalog and **Load More** for its next page when the add-on supports pagination.
 
 Use HTTPS URLs for remote add-ons and streams. HTTP URLs are supported for services running on the same Mac, including Stremio’s local streaming service.
 

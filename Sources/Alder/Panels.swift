@@ -451,7 +451,7 @@ struct SettingsScreen: View {
 
     private var about: some View {
         Group {
-            Text("Alder 1.4 for macOS").font(Theme.serif(27))
+            Text("Alder 1.4.1 for macOS").font(Theme.serif(27))
             Text("Based on Alder by aradhyas8. GNU GPL v3.").font(Theme.body(13)).foregroundColor(Theme.quiet)
             HStack {
                 Button("What’s New") {
@@ -521,7 +521,7 @@ struct SourceScreen: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             PanelHeader(title: "Sources", subtitle: store.detail?.name) { store.cancelSources() }
-            if store.finding {
+            if store.finding && store.sourceList.isEmpty {
                 VStack(spacing: 12) {
                     ProgressView().tint(Theme.gold)
                     Text("Checking your add-ons…").font(Theme.body(13)).foregroundColor(Theme.quiet)
@@ -539,6 +539,7 @@ struct SourceScreen: View {
                         ForEach(["All sources", "Direct", "P2P", "External"], id: \.self) { Text($0).tag($0) }
                     }.labelsHidden().frame(maxWidth: 135)
                     Spacer()
+                    if store.finding { ProgressView().controlSize(.small).accessibilityLabel("Checking more add-ons") }
                     if !store.sourceNotes.isEmpty { Button("Add-on Results") { providers.toggle() }.buttonStyle(GlassButtonStyle()) }
                 }
                 ScrollView {
@@ -633,7 +634,7 @@ struct ChangesScreen: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 17) {
-            PanelHeader(title: "What’s New", subtitle: "Alder 1.4") { store.sheet = nil }
+            PanelHeader(title: "What’s New", subtitle: "Alder 1.4.1") { store.sheet = nil }
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     ForEach(features, id: \.0) { feature in
